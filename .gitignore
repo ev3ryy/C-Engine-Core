@@ -1,0 +1,41 @@
+# Build output. build.c writes everything here, plus the bootstrap build.exe.
+/build/
+/build.exe
+/build.pdb
+/build.ilk
+
+# Object files, dep files, sanitizer runtime copies and debug info
+*.obj
+*.o
+*.d
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.dll
+*.exe
+
+# Plugin hot reload artifacts (M8): unique-named DLL copies, PDBs and compile locks
+*.lock
+
+# Compiler/tooling caches
+.cache/
+compile_commands.json
+
+# Crash dumps and recordings
+*.dmp
+*.prof
+
+# Editors and OS
+.vs/
+.vscode/
+*.user
+*.suo
+*.swp
+*~
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Local Claude Code settings stay untracked; shared config does not
+.claude/settings.local.json

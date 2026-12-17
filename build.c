@@ -507,17 +507,35 @@ static void run_test_binary(const Config* cfg) {
     log_line("run %s", exe);
     const int rc = spawn_wait();
     if (rc != 0) die("tests failed (exit %d)", rc);
+
+    snprintf(exe, sizeof exe, BUILD_DIR "\\%s\\test_alloc.exe", cfg->name);
+    arg_reset();
+    arg_add(exe);
+    log_line("run %s", exe);
+    if (spawn_wait() != 0) die("alloc tests failed");
     log_line("all tests passed");
 }
 
+/* One binary per module group (ROADMAP 1.3): each is a unity TU plus the
+   harness plus only the modules that group needs. */
 static void build_test(const Config* cfg) {
-    static const char* const sources[] = {
+    static const char* const base_sources[] = {
         "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_base.c",
     };
-    static const char* const names[] = {
+    static const char* const base_names[] = {
         "engine_unity", "test_main", "test_alloc", "test_base",
     };
-    build_binary(cfg, "test_base", sources, names, sizeof sources / sizeof sources[0]);
+    build_binary(cfg, "test_base", base_sources, base_names,
+                 sizeof base_sources / sizeof base_sources[0]);
+
+    static const char* const alloc_sources[] = {
+        "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_alloc_module.c",
+    };
+    static const char* const alloc_names[] = {
+        "engine_unity", "test_main", "test_alloc", "test_alloc_module",
+    };
+    build_binary(cfg, "test_alloc", alloc_sources, alloc_names,
+                 sizeof alloc_sources / sizeof alloc_sources[0]);
 }
 
 int main(int argc, char** argv) {
@@ -564,10 +582,20 @@ int main(int argc, char** argv) {
         static const char* const names[] = { "engine_unity", "test_alloc", "bench_base" };
         const Config* release = find_config("release");
         build_binary(release, "bench_base", sources, names, sizeof sources / sizeof sources[0]);
+
+        static const char* const alloc_sources[] = {
+            "engine_unity.c", "tests/test_alloc.c", "tests/bench/bench_alloc.c",
+        };
+        static const char* const alloc_names[] = { "engine_unity", "test_alloc", "bench_alloc" };
+        build_binary(release, "bench_alloc", alloc_sources, alloc_names,
+                     sizeof alloc_sources / sizeof alloc_sources[0]);
+
         arg_reset();
         arg_add(BUILD_DIR "\\release\\bench_base.exe");
-        const int rc = spawn_wait();
-        return rc != 0 ? 1 : 0;
+        if (spawn_wait() != 0) return 1;
+        arg_reset();
+        arg_add(BUILD_DIR "\\release\\bench_alloc.exe");
+        return spawn_wait() != 0 ? 1 : 0;
     }
 
     if (do_test) {

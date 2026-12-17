@@ -21,6 +21,15 @@
 #define TRAP() __builtin_trap()
 #define FORCE_INLINE static inline __attribute__((always_inline))
 
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define ASAN_ENABLED 1
+#  endif
+#endif
+#ifndef ASAN_ENABLED
+#  define ASAN_ENABLED 0
+#endif
+
 /* For macro-generated APIs where a given instantiation need not use every
    generated function. */
 #define MAYBE_UNUSED __attribute__((unused))
