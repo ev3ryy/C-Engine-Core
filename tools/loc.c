@@ -23,7 +23,9 @@ static const Module k_modules[] = {
     { "base", 900 },
     { "alloc", 1000 },
     { "platform", 1500 },
-    { "core", 1250 }, /* profiler 650 + slotmap 300 + events 400 */
+    /* profiler 933 (re-baselined at M3) + slotmap 300 + events 400 = 1633; the
+       row is raised now so M4 and M6 are not read as an overshoot of 1250. */
+    { "core", 1633 },
     { "jobs", 1100 },
     { "plugin", 900 },
     { "host", 500 },

@@ -661,6 +661,15 @@ static void build_tests(const Config* cfg) {
     };
     build_binary(cfg, "test_platform", platform_sources, platform_names,
                  sizeof platform_sources / sizeof platform_sources[0]);
+
+    static const char* const core_sources[] = {
+        "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_core.c",
+    };
+    static const char* const core_names[] = {
+        "engine_unity", "test_main", "test_alloc", "test_core",
+    };
+    build_binary(cfg, "test_core", core_sources, core_names,
+                 sizeof core_sources / sizeof core_sources[0]);
 }
 
 static void build_host(const Config* cfg) {
@@ -763,9 +772,23 @@ int main(int argc, char** argv) {
         build_binary(release, "bench_platform", platform_sources, platform_names,
                      sizeof platform_sources / sizeof platform_sources[0]);
 
+        /* Profiling is compiled off in release (it costs two clock reads per
+           zone), so the profiler benchmark needs a config that records.
+           ROADMAP M3's threshold is about the enabled path, not the stub. */
+        Config bench_prof = *release;
+        bench_prof.name = "release-prof";
+        bench_prof.prof = 1;
+        static const char* const core_sources[] = {
+            "engine_unity.c", "tests/test_alloc.c", "tests/bench/bench_core.c",
+        };
+        static const char* const core_names[] = { "engine_unity", "test_alloc", "bench_core" };
+        build_binary(&bench_prof, "bench_core", core_sources, core_names,
+                     sizeof core_sources / sizeof core_sources[0]);
+
         run_exe(release, "bench_base");
         run_exe(release, "bench_alloc");
         run_exe(release, "bench_platform");
+        run_exe(&bench_prof, "bench_core");
         return 0;
     }
 
@@ -775,23 +798,37 @@ int main(int argc, char** argv) {
         run_exe(cfg, "test_base");
         run_exe(cfg, "test_alloc");
         run_exe(cfg, "test_platform");
+        run_exe(cfg, "test_core");
         log_line("all tests passed");
         return 0;
     }
 
     if (do_tsan) {
-        /* M2 has one multithreaded suite; M5/M6/M8 append theirs (ROADMAP
-           1.5). Only the suites that touch threads are built: TSan makes every
-           binary slower and one suite does not need another's binaries. */
+        /* The suites that touch threads: platform (wait/wake) and core (the
+           profiler's concurrent writers). M5/M6/M8 append theirs (ROADMAP
+           1.5). Only those are built: TSan makes every binary slower and one
+           suite does not need another's binaries. */
         const Config* cfg = find_config("tsan");
-        static const char* const sources[] = {
+        static const char* const platform_sources[] = {
             "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_platform.c",
         };
-        static const char* const names[] = {
+        static const char* const platform_names[] = {
             "engine_unity", "test_main", "test_alloc", "test_platform",
         };
-        build_binary(cfg, "test_platform", sources, names, sizeof sources / sizeof sources[0]);
+        build_binary(cfg, "test_platform", platform_sources, platform_names,
+                     sizeof platform_sources / sizeof platform_sources[0]);
+
+        static const char* const core_sources[] = {
+            "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_core.c",
+        };
+        static const char* const core_names[] = {
+            "engine_unity", "test_main", "test_alloc", "test_core",
+        };
+        build_binary(cfg, "test_core", core_sources, core_names,
+                     sizeof core_sources / sizeof core_sources[0]);
+
         run_exe(cfg, "test_platform");
+        run_exe(cfg, "test_core");
         log_line("all tsan suites passed");
         return 0;
     }

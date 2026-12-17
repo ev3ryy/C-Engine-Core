@@ -9,7 +9,9 @@
 #define ASSERT_ENABLED 1
 #endif
 
-/* ASSERT is dev-only; VERIFY and PANIC always fire (CLAUDE.md section 5). */
+/* ASSERT is dev-only; VERIFY and PANIC always fire (CLAUDE.md section 5).
+   A failing VERIFY in release prints and traps: it is for "this cannot
+   happen", not for input validation. */
 #if ASSERT_ENABLED
 #define ASSERT(cond) \
     do { if (UNLIKELY(!(cond))) assert_fail(#cond, __FILE__, __LINE__, NULL); } while (0)

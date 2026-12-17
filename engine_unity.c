@@ -40,6 +40,9 @@
 #include "platform/linux_headless/vm.c"
 #endif
 
+/* core/ sits above platform and below host (ROADMAP appendix A). */
+#include "core/profiler.c"
+
 #include "host/config.c"
 #include "host/log.c"
 #include "host/loop.c"

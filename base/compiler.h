@@ -19,6 +19,19 @@
 
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
+
+/* Token pasting and stringizing in two steps, so the argument is expanded
+   before it is pasted or quoted. */
+#define CONCAT2(a, b) a##b
+#define CONCAT(a, b) CONCAT2(a, b)
+#define STRINGIFY2(x) #x
+#define STRINGIFY(x) STRINGIFY2(x)
+
+/* Runs fn(&var) when the variable goes out of scope, on every exit path.
+   __COUNTER__ would be the natural unique name but is a C2y extension under
+   -Wpedantic; __LINE__ is standard and good enough (say why if a zone ever
+   needs to share a line). */
+#define COMPILER_CLEANUP(fn) __attribute__((cleanup(fn)))
 #define BREAKPOINT() __builtin_debugtrap()
 #define TRAP() __builtin_trap()
 #define FORCE_INLINE static inline __attribute__((always_inline))
