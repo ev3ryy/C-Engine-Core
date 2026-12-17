@@ -31,6 +31,12 @@ static inline int bench_cmp_u64(const void* a, const void* b) {
     return x < y ? -1 : (x > y ? 1 : 0);
 }
 
+/* Keeps an accumulator in a benchmark from being optimized away. */
+static inline void bench_sink(const void* p) {
+    static volatile u8 g_sink;
+    g_sink = *(const volatile u8*)p ^ g_sink;
+}
+
 /* threshold_ns <= 0 means "for the record", always pass. */
 static inline void bench_report(const char* name, BenchFn fn, void* arg, usize iters,
                                 f64 threshold_ns) {

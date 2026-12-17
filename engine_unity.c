@@ -1,12 +1,14 @@
 /* The core is one unity translation unit: every module's .c is included here
-   in dependency order, base first (CLAUDE.md section 3). */
+   in dependency order, base first (CLAUDE.md section 3).
+
+   Base and alloc are portable; the platform backend is chosen at build time.
+   platform/thread_ctx.c is portable too (it is alloc types), so it lives with
+   the platform group. */
 
 #include "base/assert.c"
 #include "base/array.c"
 #include "base/hashmap.c"
 #include "base/str.c"
-
-#include "platform/win32/vm.c"
 
 #include "alloc/alloc.c"
 #include "alloc/arena.c"
@@ -15,3 +17,29 @@
 #include "alloc/pool.c"
 #include "alloc/scratch.c"
 #include "alloc/tlsf.c"
+
+#include "platform/thread_ctx.c"
+
+#if defined(_WIN32)
+#include "platform/win32/dll.c"
+#include "platform/win32/error.c"
+#include "platform/win32/fs.c"
+#include "platform/win32/init.c"
+#include "platform/win32/sync.c"
+#include "platform/win32/thread.c"
+#include "platform/win32/time.c"
+#include "platform/win32/topology.c"
+#include "platform/win32/vm.c"
+#else
+#include "platform/linux_headless/dll.c"
+#include "platform/linux_headless/fs.c"
+#include "platform/linux_headless/misc.c"
+#include "platform/linux_headless/sync.c"
+#include "platform/linux_headless/thread.c"
+#include "platform/linux_headless/time.c"
+#include "platform/linux_headless/vm.c"
+#endif
+
+#include "host/config.c"
+#include "host/log.c"
+#include "host/loop.c"

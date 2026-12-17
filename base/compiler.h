@@ -4,6 +4,8 @@
 /* Every compiler- and architecture-specific construct lives here so the rest
    of the code can stay plain C11 (CLAUDE.md section 2). */
 
+#include <stdint.h>
+
 #if !defined(__clang__)
 #error "clang is the only supported compiler"
 #endif
@@ -36,6 +38,33 @@
 
 #if defined(__x86_64__)
 #define ARCH_X86_64 1
+#endif
+
+/* Exact (a * b) / d without a 128-bit intermediate: the quotient and the
+   remainder are scaled separately, so each product stays inside 64 bits for
+   the divisors used here (a clock frequency or an elapsed-ns count, both far
+   below 2^32 in practice; ASSERTed). d must be nonzero. A __uint128_t version
+   would need compiler-rt's __udivti3, which the link does not carry. */
+static inline uint64_t mul_div_u64(uint64_t a, uint64_t b, uint64_t d) {
+    return (a / d) * b + ((a % d) * b) / d;
+}
+
+/* Architecture intrinsics. CPUID and RDTSC are compiler/MS-specific, so they
+   live here and nowhere else (CLAUDE.md section 2). */
+#if defined(ARCH_X86_64) && defined(_WIN32)
+#include <intrin.h>
+static inline void cpu_cpuid(uint32_t leaf, uint32_t sub, uint32_t regs[4]) {
+    int r[4];
+    __cpuidex(r, (int)leaf, (int)sub);
+    regs[0] = (uint32_t)r[0];
+    regs[1] = (uint32_t)r[1];
+    regs[2] = (uint32_t)r[2];
+    regs[3] = (uint32_t)r[3];
+}
+static inline uint64_t cpu_rdtsc(void) { return (uint64_t)__rdtsc(); }
+static inline void cpu_pause(void) { _mm_pause(); }
+#elif defined(ARCH_X86_64)
+static inline void cpu_pause(void) { __builtin_ia32_pause(); }
 #endif
 
 #endif

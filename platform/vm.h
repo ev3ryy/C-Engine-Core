@@ -11,8 +11,9 @@
 #define VM_GRANULE (64 * 1024)
 
 typedef struct VmRegion {
-    void* base;    /* start of the reservation, VM_GRANULE-aligned */
-    usize reserve; /* bytes reserved, rounded up to the granule */
+    void* base;      /* start of the reservation, VM_GRANULE-aligned */
+    usize reserve;   /* bytes reserved, rounded up to the granule */
+    usize committed; /* granule-aligned committed prefix, maintained here */
 } VmRegion;
 
 u32 vm_page_size(void);
@@ -25,5 +26,14 @@ b32 vm_commit(VmRegion* r, usize offset, usize len);
 b32 vm_decommit(VmRegion* r, usize offset, usize len);
 
 void vm_release(VmRegion* r);
+
+/* Bytes actually committed, asked of the OS so the bookkeeping above can be
+   checked against reality (M2 tests). */
+typedef struct VmStats {
+    usize reserved;
+    usize committed;
+} VmStats;
+
+b32 vm_query(const VmRegion* r, VmStats* out);
 
 #endif
