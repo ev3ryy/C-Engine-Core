@@ -23,6 +23,10 @@ typedef struct ThreadCtx {
     Frame     frame;
     ProfRing* prof;
     u32       worker_id;
+    /* Jobs running on this thread right now (M5): the debug assertion that a
+       job never waits inside itself reads it, and it is per thread because a
+       worker takes jobs from both pools. */
+    u32       job_depth;
 } ThreadCtx;
 
 STATIC_ASSERT(sizeof(ThreadCtx) % CACHE_LINE == 0, "ThreadCtx is cache-line sized");

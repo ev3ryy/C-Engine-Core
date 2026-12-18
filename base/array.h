@@ -20,6 +20,21 @@ typedef struct ArrayRaw {
 /* Returns the new buffer; updates a->ptr and a->cap in place. */
 void* array_grow(ArrayRaw* a, usize item_size, usize min_cap);
 
+static inline void array_raw_init(ArrayRaw* a, Allocator* alloc) {
+    a->ptr = NULL;
+    a->len = 0;
+    a->cap = 0;
+    a->alloc = alloc;
+}
+
+static inline void array_raw_free(ArrayRaw* a, usize item_size, usize align) {
+    if (a->ptr != NULL) mem_free(a->alloc, a->ptr, a->cap * item_size, align);
+    array_raw_init(a, a->alloc);
+}
+
+/* MAYBE_UNUSED on every generated function: a unity build instantiates the
+   macro for several names and a given program need not call all of them, and
+   -Wunused-function would otherwise turn that into a build error. */
 #define ARRAY_DEFINE(Name, T)                                                      \
     typedef struct Arr##Name {                                                     \
         T* ptr;                                                                    \

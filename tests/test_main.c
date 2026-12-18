@@ -1,7 +1,20 @@
 #include "tests/test.h"
 
 #include <string.h>
+
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include <errno.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
+
+/* The harness builds on both backends because `build tsan` (CLAUDE.md section
+   3) runs the test binaries on Linux; only the child-process launcher below
+   differs. */
 
 TestList g_tests;
 jmp_buf g_test_jmp;
@@ -54,15 +67,19 @@ static void run_one(const TestEntry* e) {
     ++g_ran;
 }
 
-/* Re-invokes this binary with --crash <name>. The child is started directly
-   through CreateProcess (the CRT's system() mangles quoted paths here) and a
-   crash test passes only if the child dies abnormally. */
+/* Re-invokes this binary with --crash <name>; a crash test passes only if the
+   child dies abnormally. The child is started directly (the CRT's system()
+   mangles quoted paths on Windows) and with an argv array on POSIX, so no
+   shell is involved either way.
+
+   Exit 42 is the child's "ran to completion without aborting" sentinel; a trap
+   or crash exits with anything else non-zero. */
 b32 test_child_expect_abort(const char* test_name) {
     char exe[1024];
-    char cmdline[2048];
 
-    /* Full path of the running exe, so the child is the same build. */
+#if defined(_WIN32)
     if (GetModuleFileNameA(NULL, exe, sizeof exe) == 0) return 0;
+    char cmdline[2048];
     snprintf(cmdline, sizeof cmdline, "\"%s\" --crash %s", exe, test_name);
 
     STARTUPINFOA si;
@@ -78,9 +95,22 @@ b32 test_child_expect_abort(const char* test_name) {
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    /* 42 is the child's "finished without aborting" sentinel; a trap or crash
-       exits with anything else non-zero. */
     return code != 0 && code != 42;
+#else
+    /* /proc/self/exe is the running binary under Linux, sanitizer build and
+       all; readlink gives its path without a lookup table. */
+    const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n <= 0) return 0;
+    exe[n] = '\0';
+
+    char* const argv[] = { exe, (char*)"--crash", (char*)test_name, NULL };
+    pid_t pid = 0;
+    if (posix_spawn(&pid, exe, NULL, NULL, argv, environ) != 0) return 0;
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return 0;
+    if (WIFSIGNALED(status)) return 1; /* the trap path: an abnormal death */
+    return WIFEXITED(status) && WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 42;
+#endif
 }
 
 void tests_register(TestList* l);

@@ -42,6 +42,13 @@
 
 /* core/ sits above platform and below host (ROADMAP appendix A). */
 #include "core/profiler.c"
+#include "core/slotmap.c"
+
+/* jobs/ sits next to core: same layer, needs platform's threads and wait/wake
+   (ROADMAP M5). counter.c before jobs.c because jobs.c queues continuations. */
+#include "jobs/counter.c"
+#include "jobs/jobs.c"
+#include "jobs/parallel_for.c"
 
 #include "host/config.c"
 #include "host/log.c"

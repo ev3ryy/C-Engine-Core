@@ -670,6 +670,27 @@ static void build_tests(const Config* cfg) {
     };
     build_binary(cfg, "test_core", core_sources, core_names,
                  sizeof core_sources / sizeof core_sources[0]);
+
+    /* M4: the slot map is a separate core module group (one binary per module
+       group, ROADMAP 1.3). */
+    static const char* const slotmap_sources[] = {
+        "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_slotmap.c",
+    };
+    static const char* const slotmap_names[] = {
+        "engine_unity", "test_main", "test_alloc", "test_slotmap",
+    };
+    build_binary(cfg, "test_slotmap", slotmap_sources, slotmap_names,
+                 sizeof slotmap_sources / sizeof slotmap_sources[0]);
+
+    /* M5: jobs are their own module group (the stress suite is the slow one). */
+    static const char* const jobs_sources[] = {
+        "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_jobs.c",
+    };
+    static const char* const jobs_names[] = {
+        "engine_unity", "test_main", "test_alloc", "test_jobs",
+    };
+    build_binary(cfg, "test_jobs", jobs_sources, jobs_names,
+                 sizeof jobs_sources / sizeof jobs_sources[0]);
 }
 
 static void build_host(const Config* cfg) {
@@ -789,6 +810,28 @@ int main(int argc, char** argv) {
         run_exe(release, "bench_alloc");
         run_exe(release, "bench_platform");
         run_exe(&bench_prof, "bench_core");
+
+        /* M4: the slot map is not thread-adjacent and needs no recording, so
+           it benchmarks in the release config. */
+        static const char* const slotmap_sources[] = {
+            "engine_unity.c", "tests/test_alloc.c", "tests/bench/bench_slotmap.c",
+        };
+        static const char* const slotmap_names[] = {
+            "engine_unity", "test_alloc", "bench_slotmap",
+        };
+        build_binary(release, "bench_slotmap", slotmap_sources, slotmap_names,
+                     sizeof slotmap_sources / sizeof slotmap_sources[0]);
+        run_exe(release, "bench_slotmap");
+
+        /* M5: jobs need the platform threads the release config already has,
+           and no profiling, so they run in the plain release config. */
+        static const char* const jobs_sources[] = {
+            "engine_unity.c", "tests/bench/bench_jobs.c",
+        };
+        static const char* const jobs_names[] = { "engine_unity", "bench_jobs" };
+        build_binary(release, "bench_jobs", jobs_sources, jobs_names,
+                     sizeof jobs_sources / sizeof jobs_sources[0]);
+        run_exe(release, "bench_jobs");
         return 0;
     }
 
@@ -799,6 +842,8 @@ int main(int argc, char** argv) {
         run_exe(cfg, "test_alloc");
         run_exe(cfg, "test_platform");
         run_exe(cfg, "test_core");
+        run_exe(cfg, "test_slotmap");
+        run_exe(cfg, "test_jobs");
         log_line("all tests passed");
         return 0;
     }
@@ -827,8 +872,20 @@ int main(int argc, char** argv) {
         build_binary(cfg, "test_core", core_sources, core_names,
                      sizeof core_sources / sizeof core_sources[0]);
 
+        /* M5: the job system's stress suite is the reason this command exists
+           (CLAUDE.md §3: TSan is not available on Windows). */
+        static const char* const jobs_sources[] = {
+            "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_jobs.c",
+        };
+        static const char* const jobs_names[] = {
+            "engine_unity", "test_main", "test_alloc", "test_jobs",
+        };
+        build_binary(cfg, "test_jobs", jobs_sources, jobs_names,
+                     sizeof jobs_sources / sizeof jobs_sources[0]);
+
         run_exe(cfg, "test_platform");
         run_exe(cfg, "test_core");
+        run_exe(cfg, "test_jobs");
         log_line("all tsan suites passed");
         return 0;
     }
