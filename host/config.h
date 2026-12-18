@@ -17,6 +17,11 @@ typedef struct LoopConfig {
 typedef struct HostConfig {
     LoopConfig loop;
     u32        max_frames; /* 0 = run until quit */
+    /* M7. Headless by default: CI and `build test` never open a window. */
+    b32        open_window;
+    u32        win_w;
+    u32        win_h;
+    const char* title; /* borrowed from argv; NULL means "engine" */
 } HostConfig;
 
 LoopConfig loop_config_default(void);

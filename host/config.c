@@ -17,6 +17,10 @@ HostConfig host_config_default(void) {
     HostConfig c;
     c.loop = loop_config_default();
     c.max_frames = 0;
+    c.open_window = 0;
+    c.win_w = 1280;
+    c.win_h = 720;
+    c.title = NULL;
     return c;
 }
 
@@ -75,6 +79,24 @@ b32 host_config_parse(HostConfig* cfg, int argc, char** argv, const char** err) 
                 *err = "bad --max-dt-ns value";
                 return 0;
             }
+        } else if (strcmp(a, "--window") == 0) {
+            cfg->open_window = 1;
+        } else if (strncmp(a, "--width=", 8) == 0) {
+            b32 ok;
+            cfg->win_w = (u32)parse_u64(a + 8, &ok);
+            if (!ok || cfg->win_w == 0) {
+                *err = "bad --width value (a window must be at least 1 px wide)";
+                return 0;
+            }
+        } else if (strncmp(a, "--height=", 9) == 0) {
+            b32 ok;
+            cfg->win_h = (u32)parse_u64(a + 9, &ok);
+            if (!ok || cfg->win_h == 0) {
+                *err = "bad --height value (a window must be at least 1 px tall)";
+                return 0;
+            }
+        } else if (strncmp(a, "--title=", 8) == 0) {
+            cfg->title = a + 8;
         } else {
             *err = k_usage;
             return 0;

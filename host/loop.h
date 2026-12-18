@@ -9,8 +9,9 @@
    fixed step with an accumulator, a per-frame step limit, a dt clamp after a
    pause, and `alpha` for interpolation. Frame phases:
      input -> events flush -> fixed x N -> update -> render -> frame barrier
-   `input` is a no-op until M7; the events flush runs the bus the callback
-   installed (M6), see LoopCallbacks.events. */
+   The input phase (M7) drains the input ring into LoopCallbacks.input; the
+   events flush runs the bus the callback installed (M6), see
+   LoopCallbacks.events. */
 
 typedef struct Engine Engine; /* host-owned singleton; M8 fills it in */
 typedef struct Events Events;
@@ -33,6 +34,14 @@ typedef struct LoopCallbacks {
        attached as main, so a loop on another thread must pass NULL (or the
        bus must have attached that thread). NULL skips the phase. */
     Events* events;
+    /* Called once per drained input event at the input phase, before the events
+       flush (M7). NULL skips delivery; the ring is still drained, because a
+       ring nobody empties fills and starts dropping. */
+    void (*input)(Engine* e, const InputEvent* ev, void* user);
+    /* Polled once per frame before the input phase; nonzero ends the loop. The
+       engine thread uses it to notice a window that the pump thread saw close,
+       which is a fact no callback argument carries. NULL never quits. */
+    b32 (*should_quit)(void* user);
 } LoopCallbacks;
 
 void host_loop_run(Engine* e, const LoopConfig* cfg, const LoopCallbacks* cb);

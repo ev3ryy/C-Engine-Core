@@ -583,6 +583,15 @@ static void link_exe(const Config* cfg, const char* const* objs, size_t obj_coun
 #if !defined(_WIN32)
     arg_add("-pthread");
     arg_add("-ldl");
+#else
+    /* M7: the window layer needs user32 (CreateWindowEx, Raw Input, the
+       message pump); it joins the allowed import list beside kernel32 and the
+       synchronization api-set (CLAUDE.md section 2). The manifest is embedded
+       for per-monitor DPI v2, UTF-8 ANSI and long paths (ROADMAP M7 step 8);
+       /MANIFEST:EMBED must precede /MANIFESTINPUT or lld refuses. */
+    arg_add("-Wl,/defaultlib:user32");
+    arg_add("-Wl,/MANIFEST:EMBED");
+    arg_add("-Wl,/MANIFESTINPUT:platform/win32/engine.manifest");
 #endif
     for (size_t i = 0; i < obj_count; ++i) arg_add(objs[i]);
     arg_add("-o");
@@ -702,6 +711,17 @@ static void build_tests(const Config* cfg) {
     };
     build_binary(cfg, "test_events", events_sources, events_names,
                  sizeof events_sources / sizeof events_sources[0]);
+
+    /* M7: the window and input-ring group. The window tests open a real
+       window on the binary's main thread. */
+    static const char* const window_sources[] = {
+        "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_window.c",
+    };
+    static const char* const window_names[] = {
+        "engine_unity", "test_main", "test_alloc", "test_window",
+    };
+    build_binary(cfg, "test_window", window_sources, window_names,
+                 sizeof window_sources / sizeof window_sources[0]);
 }
 
 static void build_host(const Config* cfg) {
@@ -852,6 +872,16 @@ int main(int argc, char** argv) {
         build_binary(release, "bench_events", events_sources, events_names,
                      sizeof events_sources / sizeof events_sources[0]);
         run_exe(release, "bench_events");
+
+        /* M7: input drain cost per frame, and loop pacing with a visible
+           window (ROADMAP M7 benchmarks). */
+        static const char* const window_sources[] = {
+            "engine_unity.c", "tests/test_alloc.c", "tests/bench/bench_window.c",
+        };
+        static const char* const window_names[] = { "engine_unity", "test_alloc", "bench_window" };
+        build_binary(release, "bench_window", window_sources, window_names,
+                     sizeof window_sources / sizeof window_sources[0]);
+        run_exe(release, "bench_window");
         return 0;
     }
 
@@ -865,6 +895,7 @@ int main(int argc, char** argv) {
         run_exe(cfg, "test_slotmap");
         run_exe(cfg, "test_jobs");
         run_exe(cfg, "test_events");
+        run_exe(cfg, "test_window");
         log_line("all tests passed");
         return 0;
     }
@@ -916,10 +947,22 @@ int main(int argc, char** argv) {
         build_binary(cfg, "test_events", events_sources, events_names,
                      sizeof events_sources / sizeof events_sources[0]);
 
+        /* M7: the input ring is SPSC across the pump and engine threads, the
+           pair TSan is for. */
+        static const char* const window_sources[] = {
+            "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_window.c",
+        };
+        static const char* const window_names[] = {
+            "engine_unity", "test_main", "test_alloc", "test_window",
+        };
+        build_binary(cfg, "test_window", window_sources, window_names,
+                     sizeof window_sources / sizeof window_sources[0]);
+
         run_exe(cfg, "test_platform");
         run_exe(cfg, "test_core");
         run_exe(cfg, "test_jobs");
         run_exe(cfg, "test_events");
+        run_exe(cfg, "test_window");
         log_line("all tsan suites passed");
         return 0;
     }

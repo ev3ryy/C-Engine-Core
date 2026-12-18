@@ -19,6 +19,7 @@
 #include "alloc/tlsf.c"
 
 #include "platform/thread_ctx.c"
+#include "platform/input.c"
 
 #if defined(_WIN32)
 #include "platform/win32/dll.c"
@@ -30,6 +31,7 @@
 #include "platform/win32/time.c"
 #include "platform/win32/topology.c"
 #include "platform/win32/vm.c"
+#include "platform/win32/window.c"
 #else
 #include "platform/linux_headless/dll.c"
 #include "platform/linux_headless/fs.c"
@@ -38,6 +40,7 @@
 #include "platform/linux_headless/thread.c"
 #include "platform/linux_headless/time.c"
 #include "platform/linux_headless/vm.c"
+#include "platform/linux_headless/window.c"
 #endif
 
 /* core/ sits above platform and below host (ROADMAP appendix A). */

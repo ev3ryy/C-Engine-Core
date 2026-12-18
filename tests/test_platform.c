@@ -288,6 +288,17 @@ TEST(config_defaults_and_parse) {
     TEST_ASSERT_EQ(cfg.loop.fixed_step_ns, 2000000, "%llu");
     TEST_ASSERT_EQ(cfg.loop.max_steps, 9, "%llu");
     TEST_ASSERT_EQ(cfg.loop.max_dt_ns, 100000000, "%llu");
+
+    /* M7: window pieces are off by default and parse independently of the
+       timing knobs (a headless CI run must never inherit a window). */
+    TEST_ASSERT(cfg.open_window == 0);
+    char* win[] = { (char*)"engine", (char*)"--window", (char*)"--width=640",
+                    (char*)"--height=480", (char*)"--title=smoke" };
+    TEST_ASSERT(host_config_parse(&cfg, 5, win, &err));
+    TEST_ASSERT(cfg.open_window == 1);
+    TEST_ASSERT_EQ(cfg.win_w, 640, "%llu");
+    TEST_ASSERT_EQ(cfg.win_h, 480, "%llu");
+    TEST_ASSERT_EQ((i64)strlen(cfg.title), 5, "%lld");
 }
 
 TEST(config_rejects_bad_values) {
@@ -297,6 +308,10 @@ TEST(config_rejects_bad_values) {
     TEST_ASSERT(!host_config_parse(&cfg, 2, bad_step, &err));
     char* bogus[] = { (char*)"engine", (char*)"--nonsense=1" };
     TEST_ASSERT(!host_config_parse(&cfg, 2, bogus, &err));
+    char* zero_w[] = { (char*)"engine", (char*)"--width=0" };
+    TEST_ASSERT(!host_config_parse(&cfg, 2, zero_w, &err));
+    char* zero_h[] = { (char*)"engine", (char*)"--height=0" };
+    TEST_ASSERT(!host_config_parse(&cfg, 2, zero_h, &err));
 }
 
 /* ---- topology ---- */

@@ -66,7 +66,7 @@ static void pacing_wait(u64 deadline_ns) {
 
 void host_loop_run(Engine* e, const LoopConfig* cfg, const LoopCallbacks* cb) {
     ASSERT(cfg != NULL && cfg->fixed_step_ns != 0);
-    ASSERT(cb != NULL && cb->frame != NULL); /* the only way out is info->quit */
+    ASSERT(cb != NULL && cb->frame != NULL); /* render/barrier is not optional */
 
     u64 acc_ns = 0;
     u64 frame_index = 0;
@@ -81,8 +81,18 @@ void host_loop_run(Engine* e, const LoopConfig* cfg, const LoopCallbacks* cb) {
         const LoopStepState st = host_loop_step(acc_ns, dt_ns, cfg);
         acc_ns = st.acc_ns;
 
+        if (cb->should_quit != NULL && cb->should_quit(cb->user)) return;
+
+        /* input (M7): drain the ring before the flush so a fixed step sees this
+           frame's keys and the events posted about them. The ring is drained
+           even when the callback is NULL, or it fills and starts dropping. */
+        InputEvent iev;
+        while (platform_input_poll(&iev)) {
+            if (cb->input != NULL) cb->input(e, &iev, cb->user);
+        }
+
         /* events flush (M6): delivered before the fixed steps, so a step sees
-           this frame's work. `input` stays a no-op until M7. */
+           this frame's work. */
         if (cb->events != NULL) event_flush(cb->events);
 
         LoopFrameInfo info;
@@ -92,8 +102,8 @@ void host_loop_run(Engine* e, const LoopConfig* cfg, const LoopCallbacks* cb) {
         info.alpha = host_loop_alpha(acc_ns, cfg->fixed_step_ns);
         info.quit = 0;
 
-        /* input (M7) is a no-op; the fixed steps are the update phase and the
-           callback is render + barrier. */
+        /* The fixed steps are the update phase; the callback is render plus
+           the frame barrier. */
         cb->frame(e, &info, cb->user);
         if (info.quit) return;
 
