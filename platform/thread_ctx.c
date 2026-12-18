@@ -5,6 +5,7 @@
 
 b32 thread_ctx_init(ThreadCtx* ctx, u32 worker_id, usize scratch_reserve, usize frame_reserve) {
     ctx->prof = NULL;
+    ctx->ev = NULL;
     ctx->worker_id = worker_id;
     ctx->job_depth = 0;
     if (!scratch_init(&ctx->scratch, scratch_reserve)) return 0;
@@ -19,4 +20,5 @@ void thread_ctx_destroy(ThreadCtx* ctx) {
     frame_destroy(&ctx->frame);
     scratch_destroy(&ctx->scratch);
     ctx->prof = NULL;
+    ctx->ev = NULL;
 }

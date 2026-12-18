@@ -691,6 +691,17 @@ static void build_tests(const Config* cfg) {
     };
     build_binary(cfg, "test_jobs", jobs_sources, jobs_names,
                  sizeof jobs_sources / sizeof jobs_sources[0]);
+
+    /* M6: the event bus is its own group (it is thread-adjacent, so it also
+       joins the TSan list). */
+    static const char* const events_sources[] = {
+        "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_events.c",
+    };
+    static const char* const events_names[] = {
+        "engine_unity", "test_main", "test_alloc", "test_events",
+    };
+    build_binary(cfg, "test_events", events_sources, events_names,
+                 sizeof events_sources / sizeof events_sources[0]);
 }
 
 static void build_host(const Config* cfg) {
@@ -832,6 +843,15 @@ int main(int argc, char** argv) {
         build_binary(release, "bench_jobs", jobs_sources, jobs_names,
                      sizeof jobs_sources / sizeof jobs_sources[0]);
         run_exe(release, "bench_jobs");
+
+        /* M6: the event bus has no threshold; the run is for the record. */
+        static const char* const events_sources[] = {
+            "engine_unity.c", "tests/bench/bench_events.c",
+        };
+        static const char* const events_names[] = { "engine_unity", "bench_events" };
+        build_binary(release, "bench_events", events_sources, events_names,
+                     sizeof events_sources / sizeof events_sources[0]);
+        run_exe(release, "bench_events");
         return 0;
     }
 
@@ -844,15 +864,17 @@ int main(int argc, char** argv) {
         run_exe(cfg, "test_core");
         run_exe(cfg, "test_slotmap");
         run_exe(cfg, "test_jobs");
+        run_exe(cfg, "test_events");
         log_line("all tests passed");
         return 0;
     }
 
     if (do_tsan) {
-        /* The suites that touch threads: platform (wait/wake) and core (the
-           profiler's concurrent writers). M5/M6/M8 append theirs (ROADMAP
-           1.5). Only those are built: TSan makes every binary slower and one
-           suite does not need another's binaries. */
+        /* The suites that touch threads: platform (wait/wake), core (the
+           profiler's concurrent writers), jobs and events (worker rings, one
+           writer per thread, one drainer). M8 appends its own (ROADMAP 1.5).
+           Only those are built: TSan makes every binary slower and one suite
+           does not need another's binaries. */
         const Config* cfg = find_config("tsan");
         static const char* const platform_sources[] = {
             "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_platform.c",
@@ -883,9 +905,21 @@ int main(int argc, char** argv) {
         build_binary(cfg, "test_jobs", jobs_sources, jobs_names,
                      sizeof jobs_sources / sizeof jobs_sources[0]);
 
+        /* M6: the event bus's rings are written by worker threads and drained
+           by the frame thread, exactly the pair TSan is for. */
+        static const char* const events_sources[] = {
+            "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_events.c",
+        };
+        static const char* const events_names[] = {
+            "engine_unity", "test_main", "test_alloc", "test_events",
+        };
+        build_binary(cfg, "test_events", events_sources, events_names,
+                     sizeof events_sources / sizeof events_sources[0]);
+
         run_exe(cfg, "test_platform");
         run_exe(cfg, "test_core");
         run_exe(cfg, "test_jobs");
+        run_exe(cfg, "test_events");
         log_line("all tsan suites passed");
         return 0;
     }

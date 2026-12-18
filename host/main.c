@@ -60,6 +60,7 @@ int main(int argc, char** argv) {
     LoopCallbacks cb;
     cb.frame = engine_frame_limited;
     cb.user = &lim;
+    cb.events = NULL; /* no bus until there are plugins that post to one (M8) */
 
     const u64 t0 = platform_time_ns();
     host_loop_run(NULL, &cfg.loop, &cb);

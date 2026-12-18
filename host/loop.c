@@ -1,6 +1,7 @@
 #include "host/loop.h"
 
 #include "base/assert.h"
+#include "core/events.h"
 
 /* ARCHITECTURE section 2: integer nanoseconds, accumulator, step limit, dt
    clamp, alpha, and pacing that sleeps and then spins the last stretch so a
@@ -80,6 +81,10 @@ void host_loop_run(Engine* e, const LoopConfig* cfg, const LoopCallbacks* cb) {
         const LoopStepState st = host_loop_step(acc_ns, dt_ns, cfg);
         acc_ns = st.acc_ns;
 
+        /* events flush (M6): delivered before the fixed steps, so a step sees
+           this frame's work. `input` stays a no-op until M7. */
+        if (cb->events != NULL) event_flush(cb->events);
+
         LoopFrameInfo info;
         info.frame_index = frame_index++;
         info.dt_var_ns = dt_ns > cfg->max_dt_ns ? cfg->max_dt_ns : dt_ns;
@@ -87,8 +92,8 @@ void host_loop_run(Engine* e, const LoopConfig* cfg, const LoopCallbacks* cb) {
         info.alpha = host_loop_alpha(acc_ns, cfg->fixed_step_ns);
         info.quit = 0;
 
-        /* input (M7) and events flush (M6) are no-ops until they exist; the
-           fixed steps are the update phase, the callback is render + barrier. */
+        /* input (M7) is a no-op; the fixed steps are the update phase and the
+           callback is render + barrier. */
         cb->frame(e, &info, cb->user);
         if (info.quit) return;
 

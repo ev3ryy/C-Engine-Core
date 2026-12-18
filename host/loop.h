@@ -7,12 +7,13 @@
 
 /* The headless main loop (ARCHITECTURE section 2): integer-nanosecond time,
    fixed step with an accumulator, a per-frame step limit, a dt clamp after a
-   pause, and `alpha` for interpolation. Frame phases up to M2:
+   pause, and `alpha` for interpolation. Frame phases:
      input -> events flush -> fixed x N -> update -> render -> frame barrier
-   `input` is a no-op until M7, the events flush until M6, and the barrier is
-   empty until jobs exist (M5). */
+   `input` is a no-op until M7; the events flush runs the bus the callback
+   installed (M6), see LoopCallbacks.events. */
 
 typedef struct Engine Engine; /* host-owned singleton; M8 fills it in */
+typedef struct Events Events;
 
 typedef struct LoopFrameInfo {
     u64 frame_index;
@@ -26,6 +27,12 @@ typedef struct LoopCallbacks {
     /* Called once per frame after the fixed steps. Sets info->quit to stop. */
     void (*frame)(Engine* e, LoopFrameInfo* info, void* user);
     void* user;
+    /* The event bus to flush at the events-flush phase, before this frame's
+       fixed steps: work posted during the last frame is visible before any
+       step runs. events_flush asserts it is called on the thread the bus
+       attached as main, so a loop on another thread must pass NULL (or the
+       bus must have attached that thread). NULL skips the phase. */
+    Events* events;
 } LoopCallbacks;
 
 void host_loop_run(Engine* e, const LoopConfig* cfg, const LoopCallbacks* cb);

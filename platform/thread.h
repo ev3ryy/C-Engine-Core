@@ -15,6 +15,7 @@
    the profiler ring stays opaque until M3 fills it in. */
 
 typedef struct ProfRing ProfRing; /* opaque; core/profiler fills it at M3 */
+typedef struct EvRing   EvRing;   /* opaque; core/events fills it at M6 */
 
 typedef struct ThreadCtx {
     /* Cache-line aligned so two contexts never share a line (CLAUDE.md section
@@ -22,6 +23,9 @@ typedef struct ThreadCtx {
     _Alignas(CACHE_LINE) Scratch scratch;
     Frame     frame;
     ProfRing* prof;
+    /* The event bus ring this context posts through (M6); NULL until the bus
+       attaches it, and event_post asserts on a NULL rather than dropping. */
+    EvRing*   ev;
     u32       worker_id;
     /* Jobs running on this thread right now (M5): the debug assertion that a
        job never waits inside itself reads it, and it is per thread because a
