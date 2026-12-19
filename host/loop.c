@@ -2,6 +2,7 @@
 
 #include "base/assert.h"
 #include "core/events.h"
+#include "plugin/plugin.h"
 
 /* ARCHITECTURE section 2: integer nanoseconds, accumulator, step limit, dt
    clamp, alpha, and pacing that sleeps and then spins the last stretch so a
@@ -106,6 +107,15 @@ void host_loop_run(Engine* e, const LoopConfig* cfg, const LoopCallbacks* cb) {
            the frame barrier. */
         cb->frame(e, &info, cb->user);
         if (info.quit) return;
+
+        /* Plugins update after the fixed steps, so they see this frame's
+           simulation. The reload check is the frame barrier: the only point
+           where no plugin code is on the stack (CLAUDE.md section 6,
+           invariant 1). */
+        if (cb->plugins != NULL) {
+            plugin_update_all(cb->plugins, cb->plugins_ctx, (f32)info.dt_var_ns / 1e9f);
+            plugin_reload_check(cb->plugins, cb->plugins_ctx);
+        }
 
         /* One frame per fixed step: the loop's cadence is the simulation's.
            Falling behind rebases the deadline instead of bursting to catch up

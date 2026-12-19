@@ -93,6 +93,52 @@ b32 platform_fs_mkdir(Str path) {
     return errno == EEXIST;
 }
 
+b32 platform_fs_copy(Str src, Str dst) {
+    PathBuf a;
+    PathBuf b;
+    if (!fs_path(src, &a) || !fs_path(dst, &b)) return 0;
+
+    const int in = open(a.buf, O_RDONLY | O_CLOEXEC);
+    if (in < 0) return 0;
+    const int out = open(b.buf, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out < 0) {
+        close(in);
+        return 0;
+    }
+
+    char buf[65536];
+    b32 ok = 1;
+    for (;;) {
+        const ssize_t n = read(in, buf, sizeof buf);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        if (n == 0) break;
+        ssize_t off = 0;
+        while (off < n) {
+            const ssize_t w = write(out, buf + off, (usize)(n - off));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = 0;
+                break;
+            }
+            off += w;
+        }
+        if (!ok) break;
+    }
+    close(in);
+    if (close(out) != 0) ok = 0;
+    return ok;
+}
+
+b32 platform_fs_delete(Str path) {
+    PathBuf pb;
+    if (!fs_path(path, &pb)) return 0;
+    return unlink(pb.buf) == 0;
+}
+
 i64 platform_fs_mtime_ns(Str path) {
     PathBuf pb;
     if (!fs_path(path, &pb)) return -1;

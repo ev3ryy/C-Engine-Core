@@ -138,6 +138,21 @@ b32 platform_fs_mkdir(Str path) {
     return GetLastError() == ERROR_ALREADY_EXISTS;
 }
 
+b32 platform_fs_copy(Str src, Str dst) {
+    WidePath a;
+    WidePath b;
+    if (!fs_to_wide(src, &a) || !fs_to_wide(dst, &b)) return 0;
+    /* CopyFileW replaces an existing destination (bFailIfExists = FALSE), which
+       is what a reload wants: the unique name is fresh anyway. */
+    return CopyFileW(a.buf, b.buf, FALSE) != 0;
+}
+
+b32 platform_fs_delete(Str path) {
+    WidePath wp;
+    if (!fs_to_wide(path, &wp)) return 0;
+    return DeleteFileW(wp.buf) != 0;
+}
+
 i64 platform_fs_mtime_ns(Str path) {
     WidePath wp;
     if (!fs_to_wide(path, &wp)) return -1;

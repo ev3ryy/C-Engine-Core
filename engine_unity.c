@@ -54,6 +54,13 @@
 #include "jobs/jobs.c"
 #include "jobs/parallel_for.c"
 
+/* plugin/ sits above jobs and core, below host (ROADMAP appendix A). seh.c is
+   the dev-only SEH wrapper (CLAUDE.md section 5). */
+#include "plugin/services.c"
+#include "plugin/seh.c"
+#include "plugin/plugin.c"
+
 #include "host/config.c"
 #include "host/log.c"
+#include "host/engine.c"
 #include "host/loop.c"

@@ -20,19 +20,31 @@ Module* platform_dll_load(Str path_utf8) {
     if (n <= 0) return NULL;
     w[n] = L'\0'; /* explicit-length conversion does not terminate */
 
+    /* LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR requires a fully qualified path, so a
+       relative one ("build/test/plugins/demo.dll", which is how the host and
+       the tests name their plugins) is resolved first. The engine treats '/'
+       as the separator everywhere; the plain Win32 call does not translate it
+       under the \\?\ rules, so normalize here. */
+    for (int i = 0; i < n; ++i) {
+        if (w[i] == L'/') w[i] = L'\\';
+    }
+    wchar_t full[32768];
+    const DWORD m = GetFullPathNameW(w, (DWORD)ARRAY_COUNT(full), full, NULL);
+    if (m == 0 || m >= ARRAY_COUNT(full)) return NULL;
+
     /* LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR keeps the plugin's own dependencies
        resolvable while refusing the current directory. */
-    HMODULE m = LoadLibraryExW(w, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
-                                         LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    if (m == NULL) return NULL;
+    HMODULE mod = LoadLibraryExW(full, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                                    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (mod == NULL) return NULL;
 
-    Module* mod = (Module*)HeapAlloc(GetProcessHeap(), 0, sizeof *mod);
-    if (mod == NULL) {
-        FreeLibrary(m);
+    Module* out = (Module*)HeapAlloc(GetProcessHeap(), 0, sizeof *out);
+    if (out == NULL) {
+        FreeLibrary(mod);
         return NULL;
     }
-    mod->handle = m;
-    return mod;
+    out->handle = mod;
+    return out;
 }
 
 void* platform_dll_symbol(Module* m, const char* name) {

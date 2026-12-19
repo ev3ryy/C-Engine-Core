@@ -444,6 +444,11 @@ static void add_common_flags(const Config* cfg) {
     };
     for (size_t i = 0; i < sizeof strict / sizeof strict[0]; ++i) arg_add(strict[i]);
     arg_add("-I.");
+    /* The host locates its plugin DLL under build/<config>/; the config name
+       is a compile-time string so the path is one constant. The quotes are
+       backslash-escaped because the child parses its command line with the
+       MSVC rules, which would otherwise strip them and leave a bare token. */
+    arg_addf("-DBUILD_CONFIG=\\\"%s\\\"", cfg->name);
 #if defined(_WIN32)
     arg_add("-g");          /* -gcodeview is the Windows dwarf->pdb path */
     arg_add("-gcodeview");
@@ -543,7 +548,8 @@ static b32 deps_newer(const char* obj, const char* dep_file) {
 
 /* ---- compile and link ---- */
 
-static void compile_unit(const Config* cfg, const char* src, const char* obj) {
+static void compile_unit_ex(const Config* cfg, const char* src, const char* obj,
+                            const char* define) {
     char dep[1200];
     snprintf(dep, sizeof dep, "%s.d", obj);
     if (!deps_newer(obj, dep)) return;
@@ -551,6 +557,7 @@ static void compile_unit(const Config* cfg, const char* src, const char* obj) {
     arg_reset();
     arg_add(g_clang);
     add_common_flags(cfg);
+    if (define != NULL) arg_add(define);
     add_sanitizer_flags(cfg, 0);
     arg_add("-MMD");
     arg_add("-MF");
@@ -562,6 +569,10 @@ static void compile_unit(const Config* cfg, const char* src, const char* obj) {
 
     log_line("  cc   %s", src);
     if (spawn_wait() != 0) die("compile failed: %s", src);
+}
+
+static void compile_unit(const Config* cfg, const char* src, const char* obj) {
+    compile_unit_ex(cfg, src, obj, NULL);
 }
 
 static void link_exe(const Config* cfg, const char* const* objs, size_t obj_count,
@@ -607,6 +618,13 @@ static void link_exe(const Config* cfg, const char* const* objs, size_t obj_coun
 
 /* ---- build units ---- */
 
+/* Where a plugin DLL for this config lands: build/<config>/plugins. The host
+   and the tests both look there, and BUILD_CONFIG in the compiler flags is the
+   same name, so the two cannot drift. */
+static void plugin_dir(const Config* cfg, char* buf, size_t cap) {
+    snprintf(buf, cap, BUILD_DIR SEP "%s" SEP "plugins", cfg->name);
+}
+
 /* Builds a set of sources and links them into exe. Each config has its own
    object directory so debug/release/asan/ubsan artifacts can coexist. */
 static void build_binary(const Config* cfg, const char* exe_name,
@@ -639,6 +657,70 @@ static void build_binary(const Config* cfg, const char* exe_name,
 #else
     (void)dir;
 #endif
+}
+
+/* A plugin is its own unity TU built into a DLL (CLAUDE.md section 3). It does
+   not link the core: everything arrives through EngineAPI. The unique PDB name
+   and the lock file are M8's answer to a reload racing a rebuild (ROADMAP 1.2);
+   the copy-under-a-unique-name step in the registry is the other half. */
+static void build_plugin_dll_ex(const Config* cfg, const char* name, const char* src,
+                                const char* out_dir, const char* define) {
+    char dir[512];
+    snprintf(dir, sizeof dir, BUILD_DIR SEP "%s", cfg->name);
+    mkdir_p(dir);
+    mkdir_p(out_dir);
+
+    /* The object is keyed on the source and the define, not only the name: the
+       demo is built twice from one source (v2 and v1) and mtime/deps alone
+       cannot tell the two objects apart. */
+    char tag[128];
+    snprintf(tag, sizeof tag, "%s%s", name, define != NULL ? "_static_def" : "");
+    char obj[512];
+    snprintf(obj, sizeof obj, "%s" SEP "plugin_%s.obj", dir, tag);
+    if (define != NULL) remove(obj); /* a changed define is not a dep the .d files know */
+    compile_unit_ex(cfg, src, obj, define);
+
+    char dll[512];
+    snprintf(dll, sizeof dll, "%s" SEP "%s%s", out_dir, name,
+#if defined(_WIN32)
+             ".dll"
+#else
+             ".so"
+#endif
+    );
+    char tmp[600];
+    snprintf(tmp, sizeof tmp, "%s.new", dll);
+
+    arg_reset();
+    arg_add(g_clang);
+    arg_add("-shared");
+#if defined(_WIN32)
+    arg_add("-fuse-ld=lld");
+    arg_add("-Wl,/nodefaultlib:libcmt");
+    arg_add("-Wl,/defaultlib:msvcrt");
+    arg_add("-Wl,/defaultlib:synchronization");
+    arg_add("-Wl,/defaultlib:user32");
+    /* Unique PDB per build: a reload of a module whose PDB is locked by the
+       compiler is the failure this prevents. */
+    arg_addf("-Wl,/PDB:%s" SEP "plugin_%s.pdb", dir, name);
+#endif
+    add_sanitizer_flags(cfg, 1);
+    arg_add(obj);
+    arg_add("-o");
+    arg_add(tmp);
+
+    log_line("  dll  %s", dll);
+    if (spawn_wait() != 0) die("plugin link failed: %s", src);
+    remove(dll);
+    if (rename(tmp, dll) != 0) die("failed to move %s into place", tmp);
+#if defined(_WIN32)
+    if (cfg->asan || cfg->ubsan) place_sanitizer_runtime(out_dir);
+#endif
+}
+
+static void build_plugin_dll(const Config* cfg, const char* name, const char* src,
+                             const char* out_dir) {
+    build_plugin_dll_ex(cfg, name, src, out_dir, NULL);
 }
 
 /* One binary per module group (ROADMAP 1.3): each is the unity TU plus the
@@ -722,6 +804,24 @@ static void build_tests(const Config* cfg) {
     };
     build_binary(cfg, "test_window", window_sources, window_names,
                  sizeof window_sources / sizeof window_sources[0]);
+
+    /* M8: the plugin group. The demo plugin is built as a DLL first, because
+       the reload tests load it from disk; the test binary then runs against
+       that file. */
+    char pdir[512];
+    plugin_dir(cfg, pdir, sizeof pdir);
+    build_plugin_dll(cfg, "demo", "plugins/demo/demo.c", pdir);
+    /* The v1 variant is the migration test's "old plugin": a real older DLL
+       built from the same source, so the reload runs a real migrate. */
+    build_plugin_dll_ex(cfg, "demo_v1", "plugins/demo/demo.c", pdir, "-DDEMO_VERSION=1");
+    static const char* const plugin_sources[] = {
+        "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_plugin.c",
+    };
+    static const char* const plugin_names[] = {
+        "engine_unity", "test_main", "test_alloc", "test_plugin",
+    };
+    build_binary(cfg, "test_plugin", plugin_sources, plugin_names,
+                 sizeof plugin_sources / sizeof plugin_sources[0]);
 }
 
 static void build_host(const Config* cfg) {
@@ -729,6 +829,38 @@ static void build_host(const Config* cfg) {
     static const char* const host_names[] = { "engine_unity", "host_main" };
     build_binary(cfg, "engine", host_sources, host_names,
                  sizeof host_sources / sizeof host_sources[0]);
+}
+
+/* --plugins-static (M8): the demo plugin's desc is linked into the exe, so the
+   release build runs it without hot reload. The same source compiles with
+   -DPLUGIN_STATIC, which makes its export macro inert and gives the host a
+   plain `plugin_get_desc` to call. */
+static void build_host_static(const Config* cfg) {
+    char dir[512];
+    snprintf(dir, sizeof dir, BUILD_DIR SEP "%s", cfg->name);
+    mkdir_p(dir);
+
+    char objs[3][512];
+    snprintf(objs[0], sizeof objs[0], "%s" SEP "engine_unity.obj", dir);
+    snprintf(objs[1], sizeof objs[1], "%s" SEP "host_main.obj", dir);
+    snprintf(objs[2], sizeof objs[2], "%s" SEP "plugin_demo_static.obj", dir);
+    compile_unit(cfg, "engine_unity.c", objs[0]);
+    compile_unit_ex(cfg, "host/main.c", objs[1], "-DHOST_PLUGINS_STATIC");
+    compile_unit_ex(cfg, "plugins/demo/demo.c", objs[2], "-DPLUGIN_STATIC");
+
+    const char* obj_list[3] = { objs[0], objs[1], objs[2] };
+    char exe[512];
+    snprintf(exe, sizeof exe, "%s" SEP "engine%s", dir,
+#if defined(_WIN32)
+             ".exe"
+#else
+             ""
+#endif
+    );
+    link_exe(cfg, obj_list, 3, exe);
+#if defined(_WIN32)
+    if (cfg->asan || cfg->ubsan) place_sanitizer_runtime(dir);
+#endif
 }
 
 static char* exe_path(const Config* cfg, const char* name, char* buf, size_t cap) {
@@ -759,6 +891,7 @@ int main(int argc, char** argv) {
     b32 do_loc = 0;
     b32 do_bench = 0;
     b32 do_tsan = 0;
+    b32 plugins_static = 0;
 
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -771,12 +904,13 @@ int main(int argc, char** argv) {
         } else if (strcmp(a, "tsan") == 0) {
             do_tsan = 1;
         } else if (strcmp(a, "--plugins-static") == 0) {
-            die("--plugins-static arrives in M8");
+            plugins_static = 1;
         } else if (find_config(a) != NULL) {
             config_name = a;
         } else {
             die("unknown command: %s\n"
-                "usage: build [debug|release|asan|ubsan|test|tsan|bench|loc]", a);
+                "usage: build [debug|release|asan|ubsan|test|tsan|bench|loc] [--plugins-static]",
+                a);
         }
     }
 
@@ -882,6 +1016,21 @@ int main(int argc, char** argv) {
         build_binary(release, "bench_window", window_sources, window_names,
                      sizeof window_sources / sizeof window_sources[0]);
         run_exe(release, "bench_window");
+
+        /* M8: the reload path's cost without a compilation (ROADMAP M8
+           benchmark: < ~100-200 ms). The demo DLL is built first. */
+        char pdir[512];
+        plugin_dir(release, pdir, sizeof pdir);
+        build_plugin_dll(release, "demo", "plugins/demo/demo.c", pdir);
+        static const char* const plugin_sources[] = {
+            "engine_unity.c", "tests/test_alloc.c", "tests/bench/bench_plugin.c",
+        };
+        static const char* const plugin_names[] = {
+            "engine_unity", "test_alloc", "bench_plugin",
+        };
+        build_binary(release, "bench_plugin", plugin_sources, plugin_names,
+                     sizeof plugin_sources / sizeof plugin_sources[0]);
+        run_exe(release, "bench_plugin");
         return 0;
     }
 
@@ -896,6 +1045,7 @@ int main(int argc, char** argv) {
         run_exe(cfg, "test_jobs");
         run_exe(cfg, "test_events");
         run_exe(cfg, "test_window");
+        run_exe(cfg, "test_plugin");
         log_line("all tests passed");
         return 0;
     }
@@ -958,11 +1108,27 @@ int main(int argc, char** argv) {
         build_binary(cfg, "test_window", window_sources, window_names,
                      sizeof window_sources / sizeof window_sources[0]);
 
+        /* M8: the reload path copies a DLL while another thread may be reading
+           it, and the plugin group loads modules; it joins the TSan list. */
+        char pdir[512];
+        plugin_dir(cfg, pdir, sizeof pdir);
+        build_plugin_dll(cfg, "demo", "plugins/demo/demo.c", pdir);
+        build_plugin_dll_ex(cfg, "demo_v1", "plugins/demo/demo.c", pdir, "-DDEMO_VERSION=1");
+        static const char* const plugin_sources[] = {
+            "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_plugin.c",
+        };
+        static const char* const plugin_names[] = {
+            "engine_unity", "test_main", "test_alloc", "test_plugin",
+        };
+        build_binary(cfg, "test_plugin", plugin_sources, plugin_names,
+                     sizeof plugin_sources / sizeof plugin_sources[0]);
+
         run_exe(cfg, "test_platform");
         run_exe(cfg, "test_core");
         run_exe(cfg, "test_jobs");
         run_exe(cfg, "test_events");
         run_exe(cfg, "test_window");
+        run_exe(cfg, "test_plugin");
         log_line("all tsan suites passed");
         return 0;
     }
@@ -973,9 +1139,14 @@ int main(int argc, char** argv) {
 
     /* Every config builds the host executable and the test binaries, so each
        one is compiled under the full flag set (M0/M2 exit gates). Only `test`
-       runs them. */
+       runs them. --plugins-static links the demo plugin into the exe instead
+       of loading it (M8). */
     const Config* cfg = find_config(config_name);
-    build_host(cfg);
+    if (plugins_static) {
+        build_host_static(cfg);
+    } else {
+        build_host(cfg);
+    }
     build_tests(cfg);
     char exe[512];
     log_line("built %s", exe_path(cfg, "engine", exe, sizeof exe));

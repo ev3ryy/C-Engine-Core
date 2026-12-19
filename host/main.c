@@ -3,13 +3,14 @@
 #include "base/assert.h"
 #include "base/str.h"
 #include "host/config.h"
+#include "host/engine.h"
 #include "host/log.h"
 #include "host/loop.h"
 #include "platform/platform.h"
+#include "plugin/plugin.h"
 
-/* The host executable: platform init, config, the window (M7), the headless
-   loop and a clean shutdown. Until M8 there are no plugins, so the frame
-   callback only logs a heartbeat and honors --frames.
+/* The host executable: platform init, config, the window (M7), the engine
+   subsystems (M8) and the loop.
 
    Layout with a window (ARCHITECTURE section 2): the process main thread owns
    the window and pumps it; the engine loop runs on a second thread. A Win32
@@ -17,7 +18,11 @@
    be the thread that simulates. The two sides meet at the portable input ring
    (pump -> engine) and the reverse command channel (engine -> pump). Without
    --window the loop runs on the main thread as before and the window layer is
-   never touched. */
+   never touched.
+
+   Plugins (M8): the demo plugin loads from build/<config>/plugins/demo.dll
+   when it exists, or is linked in with --plugins-static. The loop updates it
+   and checks for reloads at the frame barrier. */
 
 static volatile u32 g_window_closed; /* pump thread saw the window die */
 static volatile u32 g_engine_done;   /* engine thread returned from the loop */
@@ -28,6 +33,7 @@ typedef struct EngineRun {
     LoopConfig    loop;
     u32           max_frames; /* 0 = run until quit */
     LoopCallbacks cb;
+    Engine*       engine;
 } EngineRun;
 
 static void engine_frame(Engine* e, LoopFrameInfo* info, void* user) {
@@ -43,8 +49,7 @@ static void engine_frame(Engine* e, LoopFrameInfo* info, void* user) {
 }
 
 /* Keyboard and mouse in a headless demo host are logged, so `--window` shows
-   the whole chain (raw input -> ring -> input phase -> handler) working before
-   there is a game to consume it in M8. */
+   the whole chain (raw input -> ring -> input phase -> handler) working. */
 static void engine_input(Engine* e, const InputEvent* ev, void* user) {
     (void)e;
     (void)user;
@@ -62,8 +67,30 @@ static b32 engine_should_quit(void* user) {
 
 static void engine_thread_fn(void* arg) {
     EngineRun* run = (EngineRun*)arg;
-    host_loop_run(NULL, &run->loop, &run->cb);
+    host_loop_run(run->engine, &run->loop, &run->cb);
     __atomic_store_n(&g_engine_done, 1, __ATOMIC_RELEASE);
+}
+
+/* Loads the demo plugin from the build tree, or registers the statically
+   linked desc when --plugins-static built the exe. Returns 0 when there is no
+   plugin to run, which is a valid headless host. */
+static void engine_load_demo(Engine* e) {
+#if defined(HOST_PLUGINS_STATIC)
+    /* The static build links plugins/demo/demo.c into the exe; its desc is a
+       plain symbol (PLUGIN_STATIC makes the export macro inert). */
+    extern PluginDesc* plugin_get_desc(void);
+    if (plugin_add_static(e->plugins, plugin_get_desc()) == NULL) {
+        log_msg(LOG_WARN, "plugin", "static demo plugin refused");
+    }
+#else
+    /* The DLL sits next to the exe (build/<config>/plugins/demo.dll). build.c
+       runs the binary from the repo root, so the path is relative to it; a
+       missing file is not an error, it just means no demo plugin. */
+    const Str path = STR_LIT("build/" BUILD_CONFIG "/plugins/demo.dll");
+    if (plugin_load(e->plugins, path) == NULL) {
+        log_msg(LOG_INFO, "plugin", "no demo plugin at %.*s", (int)path.len, path.ptr);
+    }
+#endif
 }
 
 int main(int argc, char** argv) {
@@ -89,20 +116,49 @@ int main(int argc, char** argv) {
     log_msg(LOG_INFO, "host", "engine up: %u physical / %u logical cores", cpu.physical,
             cpu.logical);
 
+    /* The host's allocator: a vm-backed heap for the subsystems that outlive a
+       frame. The engine thread gets its own context (scratch and frame
+       arenas): TLS is only how external threads find a context, never how the
+       engine's own threads carry one (CLAUDE.md section 5). */
+    AllocVmStats vst;
+    Allocator alloc = alloc_vm_create(&vst);
+    alloc_vm_tag(&alloc, "host");
+
+    Engine engine;
+    EngineConfig ec;
+    ec.alloc = &alloc;
+    ec.with_jobs = 0;  /* the demo plugin does not submit jobs; the pool is opt-in */
+    ec.with_prof = 0;  /* and it does not use zones yet */
+    if (!engine_init(&engine, &ec)) {
+        log_msg(LOG_ERROR, "host", "engine_init failed");
+        platform_shutdown();
+        return 1;
+    }
+    engine_load_demo(&engine);
+    if (!plugin_start_all(engine.plugins)) {
+        log_msg(LOG_WARN, "plugin", "a plugin failed to start; it is skipped");
+    }
+
     EngineRun run;
     run.loop = cfg.loop;
     run.max_frames = cfg.max_frames;
     run.cb.frame = engine_frame;
     run.cb.user = &run;
-    run.cb.events = NULL; /* no bus until there are plugins that post to one (M8) */
+    run.cb.events = engine.events;
     run.cb.input = engine_input;
     run.cb.should_quit = NULL;
+    run.cb.plugins = engine.plugins;
+    run.cb.plugins_ctx = NULL;
+    run.engine = &engine;
 
-    /* The engine thread gets its own context (scratch and frame arenas): TLS is
-       only how external threads find a context, never how the engine's own
-       threads carry one (CLAUDE.md section 5). */
     ThreadCtx ctx;
     const b32 ctx_ok = thread_ctx_init(&ctx, 0, 256 * 1024, 64 * 1024);
+    if (ctx_ok) {
+        /* The bus delivers on the thread that attached as its main; that is
+           the thread the loop runs on, so attach here and detach below. */
+        events_attach_main(engine.events, &ctx);
+        run.cb.plugins_ctx = &ctx;
+    }
 
     const u64 t0 = platform_time_ns();
 
@@ -111,21 +167,17 @@ int main(int argc, char** argv) {
         const WindowDesc wd = { str_from_cstr(title), cfg.win_w, cfg.win_h };
         if (!platform_window_create(&wd)) {
             log_msg(LOG_ERROR, "window", "platform_window_create failed");
-            if (ctx_ok) thread_ctx_destroy(&ctx);
-            platform_shutdown();
-            return 1;
+            goto shutdown;
         }
         log_msg(LOG_INFO, "window", "%ux%u window open", cfg.win_w, cfg.win_h);
 
         run.cb.should_quit = engine_should_quit;
-        Thread* engine = platform_thread_create(engine_thread_fn, &run, "engine",
-                                                ctx_ok ? &ctx : NULL);
-        if (engine == NULL) {
+        Thread* engine_thread = platform_thread_create(engine_thread_fn, &run, "engine",
+                                                       ctx_ok ? &ctx : NULL);
+        if (engine_thread == NULL) {
             log_msg(LOG_ERROR, "window", "engine thread creation failed");
-            if (ctx_ok) thread_ctx_destroy(&ctx);
             platform_window_destroy();
-            platform_shutdown();
-            return 1;
+            goto shutdown;
         }
 
         /* Pump until the engine is done or the window is gone. A 1 ms cap per
@@ -140,19 +192,24 @@ int main(int argc, char** argv) {
                 break;
             }
         }
-        platform_thread_join(engine);
+        platform_thread_join(engine_thread);
         platform_window_destroy();
     } else {
-        /* Headless: the engine loop is the main thread (and the events bus'
-           frame thread, when M8 installs one). */
+        /* Headless: the engine loop is the main thread. */
         if (ctx_ok) platform_thread_ctx_set(&ctx);
-        host_loop_run(NULL, &run.loop, &run.cb);
+        host_loop_run(&engine, &run.loop, &run.cb);
     }
 
     const u64 t1 = platform_time_ns();
     log_msg(LOG_INFO, "host", "engine down after %llu ms",
             (unsigned long long)((t1 - t0) / 1000000ull));
-    if (ctx_ok) thread_ctx_destroy(&ctx);
+
+shutdown:
+    if (ctx_ok) {
+        events_detach(engine.events, &ctx);
+        thread_ctx_destroy(&ctx);
+    }
+    engine_shutdown(&engine);
     platform_shutdown();
     return 0;
 }

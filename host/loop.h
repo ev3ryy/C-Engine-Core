@@ -13,8 +13,9 @@
    events flush runs the bus the callback installed (M6), see
    LoopCallbacks.events. */
 
-typedef struct Engine Engine; /* host-owned singleton; M8 fills it in */
+typedef struct Engine Engine; /* host-owned singleton (host/engine.h) */
 typedef struct Events Events;
+typedef struct PluginRegistry PluginRegistry;
 
 typedef struct LoopFrameInfo {
     u64 frame_index;
@@ -42,6 +43,12 @@ typedef struct LoopCallbacks {
        engine thread uses it to notice a window that the pump thread saw close,
        which is a fact no callback argument carries. NULL never quits. */
     b32 (*should_quit)(void* user);
+    /* The plugin registry to update and to check for reloads (M8). Update runs
+       after the fixed steps; the reload check runs at the frame barrier, which
+       is the only place a reload may happen (CLAUDE.md section 6, invariant
+       1). NULL skips both. */
+    PluginRegistry* plugins;
+    ThreadCtx*      plugins_ctx; /* the context plugins update with; NULL uses none */
 } LoopCallbacks;
 
 void host_loop_run(Engine* e, const LoopConfig* cfg, const LoopCallbacks* cb);

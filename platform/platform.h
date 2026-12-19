@@ -43,6 +43,13 @@ b32 platform_fs_read_all(Str path, Allocator* a, Span* out);
 b32 platform_fs_write_all(Str path, Span data);
 b32 platform_fs_mkdir(Str path);
 i64 platform_fs_mtime_ns(Str path); /* -1 when the path does not exist */
+/* Byte copy without an intermediate allocation: the hot-reload path copies a
+   DLL under a unique name on every reload (M8), and a read/write pair would
+   need the caller to know the exact allocation size to free it. */
+b32 platform_fs_copy(Str src, Str dst);
+/* False when the path is missing or still mapped; the reload path treats a
+   failed delete as a leftover file, not a failed reload. */
+b32 platform_fs_delete(Str path);
 
 typedef struct Module Module;
 
