@@ -4,7 +4,7 @@
 #include "base/compiler.h"
 #include "platform/platform.h"
 
-/* One wait/wake primitive for the whole engine (CLAUDE.md section 5):
+/* One wait/wake primitive for the whole engine:
    WaitOnAddress/WakeByAddress. Spurious wakeups are part of the contract, so
    callers loop on the value; this layer adds none of its own. */
 
@@ -19,6 +19,6 @@ void platform_wait(u32* addr, u32 expected, u32 timeout_ms) {
 void platform_wake(u32* addr) {
     ASSERT(addr != NULL);
     /* Wake all: a lost wakeup costs a timeout, waking too many only costs a
-       re-check. Sleeping counts are not tracked here; M5's parker rooms that. */
+       re-check. Sleeping counts are not tracked here; the job parker rooms that. */
     WakeByAddressAll(addr);
 }

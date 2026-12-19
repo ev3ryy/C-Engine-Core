@@ -6,18 +6,19 @@
 #include "base/hash.h"
 #include "base/mem.h"
 #include "base/str.h"
+#include "core/events.h"
 #include "platform/platform.h"
 #include "tests/test.h"
 #include "tests/trace_check.h"
 
-/* M3 test matrix (ARCHITECTURE section 3, ROADMAP M3): record integrity with
+/* Test matrix: record integrity with
    concurrent writers (one ring per thread, drained after the join), ring wrap
    and flight-recorder depth, trace JSON validity through the in-tree
    validator, zone interning, unmatched spans, the crash dump, and a disabled
    build carrying no recording.
 
    Every fixture asserts that the allocator it gave the profiler got every
-   byte back: a profiler that leaks would otherwise only show up in M9. */
+   byte back: a profiler that leaks would otherwise be missed until shutdown. */
 
 static TraceList g_trace; /* static: a multi-MB list does not belong on the stack */
 
@@ -601,7 +602,99 @@ TEST(trace_validator_rejects_bad_json) {
     TEST_ASSERT(strcmp(g_trace.ev[0].name, "f\"q") == 0);
 }
 
+/* ---- event type registry bounds ---- */
+
+TEST(events_name_and_size_bounds) {
+    AllocVmStats vst;
+    Allocator a = alloc_vm_create(&vst);
+    Events* ev = events_init(&a, NULL);
+    TEST_ASSERT(ev != NULL);
+
+    char n64[EVENTS_NAME_MAX + 2];
+    for (usize i = 0; i < EVENTS_NAME_MAX; ++i) n64[i] = 'a' + (char)(i % 26);
+    n64[EVENTS_NAME_MAX] = '\0';
+    TEST_ASSERT(event_register(ev, n64, 0) != NULL);
+
+    char n65[EVENTS_NAME_MAX + 2];
+    for (usize i = 0; i <= EVENTS_NAME_MAX; ++i) n65[i] = 'a' + (char)(i % 26);
+    n65[EVENTS_NAME_MAX + 1] = '\0';
+    TEST_ASSERT(event_register(ev, n65, 0) == NULL);
+
+    TEST_ASSERT(event_register(ev, "huge", (usize)-1 - 7) == NULL);
+    TEST_ASSERT(event_register(ev, "huge2", (usize)-1) == NULL);
+
+    events_shutdown(ev);
+    TEST_ASSERT_EQ(vst.allocs, vst.frees, "%llu");
+}
+
+/* ---- profiler nesting beyond the stored depth ---- */
+
+TEST(prof_nesting_past_stack_depth_stays_balanced) {
+    ProfFixture f;
+    fixture_open(&f, NULL);
+    for (u32 i = 0; i < PROF_STACK_DEPTH + 3; ++i) {
+        prof_begin(&f.main_ctx, f.z_main, i);
+    }
+    for (u32 i = 0; i < PROF_STACK_DEPTH + 3; ++i) prof_end(&f.main_ctx);
+    fixture_barrier(&f, 1);
+    ProfStats st;
+    prof_stats(f.p, &st);
+    TEST_ASSERT_EQ(st.unmatched, 3, "%llu"); /* only the overflow begins */
+    fixture_parse_trace(&f);
+    TEST_ASSERT_EQ(trace_count_named(&g_trace, "main_zone"), PROF_STACK_DEPTH, "%llu");
+    fixture_close(&f);
+}
+
+/* ---- profiler zone hash collisions are resolved by name ---- */
+
+TEST(prof_zone_hash_collision_keeps_names_distinct) {
+    enum { TABLE = 1u << 18, TABLE_MASK = TABLE - 1 };
+    static u32 table_h[TABLE];
+    static char table_s[TABLE][24];
+    char a_name[24];
+    char b_name[24];
+    b32 found = 0;
+    for (u32 i = 0; i < 400000u && !found; ++i) {
+        char name[24];
+        const int n = snprintf(name, sizeof name, "zone_%u", i);
+        if (n <= 0) continue;
+        const u32 h = (u32)hash_bytes(name, (usize)n);
+        u32 slot = (h * 2654435761u) >> 14 & TABLE_MASK;
+        for (;;) {
+            if (table_h[slot] == 0) {
+                table_h[slot] = h;
+                mem_copy(table_s[slot], name, (usize)n + 1);
+                break;
+            }
+            if (table_h[slot] == h && strcmp(table_s[slot], name) != 0) {
+                mem_copy(a_name, name, sizeof a_name);
+                mem_copy(b_name, table_s[slot], sizeof b_name);
+                found = 1;
+                break;
+            }
+            slot = (slot + 1) & TABLE_MASK;
+        }
+    }
+    TEST_ASSERT_MSG(found, "could not find a 32-bit hash collision pair");
+    TEST_ASSERT(strcmp(a_name, b_name) != 0);
+    TEST_ASSERT_EQ((u32)hash_bytes(a_name, strlen(a_name)),
+                   (u32)hash_bytes(b_name, strlen(b_name)), "%llu");
+
+    ProfFixture f;
+    fixture_open(&f, NULL);
+    const ProfZoneId a = prof_zone_id(f.p, a_name);
+    const ProfZoneId b = prof_zone_id(f.p, b_name);
+    TEST_ASSERT(a != PROF_ZONE_NONE && b != PROF_ZONE_NONE);
+    TEST_ASSERT(a != b);
+    TEST_ASSERT(strcmp(prof_zone_name(f.p, a), a_name) == 0);
+    TEST_ASSERT(strcmp(prof_zone_name(f.p, b), b_name) == 0);
+    fixture_close(&f);
+}
+
 void tests_register(TestList* l) {
+    TEST_ADD(l, events_name_and_size_bounds);
+    TEST_ADD(l, prof_nesting_past_stack_depth_stays_balanced);
+    TEST_ADD(l, prof_zone_hash_collision_keeps_names_distinct);
     TEST_ADD(l, prof_noop_paths_record_nothing);
     TEST_ADD(l, prof_zone_ids_intern_and_survive);
     TEST_ADD(l, prof_zone_distinct_names_never_alias);

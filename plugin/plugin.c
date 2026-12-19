@@ -11,22 +11,24 @@
 #include "platform/platform.h"
 #include "plugin/seh.h"
 
-/* The plugin registry (ROADMAP M8).
+/* The plugin registry.
 
    A Plugin is one loaded (or statically linked) module plus the host-owned
-   state it runs against. The registry owns the desc pointer, the state buffer,
-   the module handle and the snapshot used for rollback; a plugin owns nothing
-   the host can see, which is what makes unload safe.
+   state it runs against. The registry owns the desc pointer, the state buffer
+   and the module handle; a plugin owns nothing the host can see, which is what
+   makes unload safe.
 
-   Hot reload, in the order the invariants require (CLAUDE.md section 6):
+   Hot reload:
      1. only from plugin_reload_check, which the host calls at the frame
         barrier;
-     2. the plugin's owner bindings (events, services) are removed before the
+     2. the plugin's owner jobs are cancelled and drained, and owner bindings
+        (events, services, change hooks) are snapshotted and removed before the
         old code is touched, so no callback can land in a module about to go;
      3. the DLL is copied to a unique name and loaded from the copy, so the
-        compiler can rewrite the original and no PDB is locked;
-     4. any failure (copy, load, ABI check, migrate, on_reload) restores the
-        old state from the snapshot and keeps the old module;
+        compiler can rewrite the original without locking it;
+     4. any failure (copy, load, ABI check, migrate, on_reload) removes the
+        new bindings and module, then restores the pre-reload state, fault
+        flag, module and old binding snapshot;
      5. the old module is unloaded only after the new one is live, so N cycles
         leave no loaded instance behind.
 
@@ -37,12 +39,15 @@
    pattern. */
 
 #define PLUGIN_MAX_SUBS 8 /* event subscriptions one plugin may hold */
+#define PLUGIN_MAX_SERVICE_BINDINGS 64 /* at least PLUGIN_MAX_SERVICES */
 
 /* One subscription's host-side record. The bus hands this back as `user`, so
    the trampoline reaches the plugin and its handler without a lookup, and a
-   plugin may subscribe to several types. */
+   plugin may subscribe to several types. type is the registry entry used to
+   re-register on rollback. */
 typedef struct PluginSub {
     Plugin*       p;
+    EventType*    type;
     PluginEventFn fn;
     void*         user;
     b32           active;
@@ -60,23 +65,25 @@ struct Plugin {
     u32             version;
     usize           state_size;
     void*           state;    /* host-owned, state_size bytes */
-    void*           snapshot; /* rollback copy of state, state_size bytes */
     OwnerId         owner;
     u64             mtime_ns;
-    u32             gen;      /* bumped per reload; names the unique DLL copy */
+    u32             gen;      /* bumped per successful reload */
     char*           dep_names[PLUGIN_MAX_DEPS]; /* host copies, NULL-terminated */
     u32             dep_count;
     EngineAPI       api;
     PluginSub       subs[PLUGIN_MAX_SUBS];
     u32             sub_count;
     b32             started;
-    b32             faulted;
     b32             is_static;
     b32             path_is_copy; /* path is a unique copy to delete on unload */
-    /* False once unload begins: a queued job's trampoline reads it, so the
-       plugin's code is never called after the module goes. */
+    /* Atomic flags: queued jobs and worker-side faults read them from other
+       threads. live is cleared once unload begins; cancelling is set before a
+       drain so cooperative jobs see job_cancelled and leave; needs_cleanup
+       asks the frame thread to unbind a faulted plugin. */
     b32             live;
-    u32             jobs_outstanding; /* host side; drained before a reload */
+    b32             faulted;
+    b32             cancelling;
+    b32             needs_cleanup;
 };
 
 struct PluginRegistry {
@@ -105,6 +112,7 @@ static b32 str_copy_buf(char* dst, usize cap, Str s) {
     return 1;
 }
 
+#if PLUGIN_HOT_RELOAD
 static Str str_dup(Allocator* a, Str s) {
     Str out;
     out.ptr = NULL;
@@ -118,11 +126,13 @@ static Str str_dup(Allocator* a, Str s) {
     out.len = s.len;
     return out;
 }
+#endif
 
 static void str_free(Allocator* a, Str s) {
     if (s.ptr != NULL) mem_free(a, (void*)s.ptr, s.len + 1, 1);
 }
 
+#if PLUGIN_HOT_RELOAD
 /* "dir/name_N.dll": the unique copy a load or reload loads from (invariant 3).
    The original's extension is preserved so the loader treats it as a DLL.
 
@@ -163,11 +173,12 @@ static Str make_copy_path(Allocator* a, Str original, u64 tag) {
     return out;
 }
 
-/* A name no other load in this process has used: the monotonic clock is
-   nanosecond-resolution, and the counter breaks a tie within one tick. */
+/* A name no other load in this process has used: the monotonic clock units
+   are not a uniqueness guarantee, so a per-registry counter breaks any tie. */
 static u64 copy_tag(PluginRegistry* r) {
     return platform_time_ns() * 1000ull + (u64)(++r->copy_seq % 1000u);
 }
+#endif /* PLUGIN_HOT_RELOAD */
 
 /* ---- ABI validation ---- */
 
@@ -225,7 +236,6 @@ static Plugin* reg_new_plugin(PluginRegistry* r) {
 static void reg_free_plugin(PluginRegistry* r, Plugin* p) {
     Allocator* a = r->cfg.alloc;
     if (p->state != NULL) mem_free(a, p->state, p->state_size, 16);
-    if (p->snapshot != NULL) mem_free(a, p->snapshot, p->state_size, 16);
     for (u32 i = 0; i < p->dep_count; ++i) {
         if (p->dep_names[i] != NULL) mem_free(a, p->dep_names[i], strlen(p->dep_names[i]) + 1, 1);
     }
@@ -253,8 +263,10 @@ static b32 reg_copy_deps(PluginRegistry* r, Plugin* p) {
 
 /* ---- load ---- */
 
+#if PLUGIN_HOT_RELOAD
 static Module* reg_load_copy(PluginRegistry* r, Str original, Str* copy_path,
                              PluginDesc** desc);
+#endif
 
 static Plugin* reg_finish_load(PluginRegistry* r, Plugin* p, const char* who) {
     const char* err = desc_validate(p->desc);
@@ -278,26 +290,42 @@ static Plugin* reg_finish_load(PluginRegistry* r, Plugin* p, const char* who) {
        the buffers stay NULL and every accessor tolerates that. */
     if (p->state_size != 0) {
         p->state = mem_alloc(r->cfg.alloc, p->state_size, 16);
-        p->snapshot = mem_alloc(r->cfg.alloc, p->state_size, 16);
-        if (p->state == NULL || p->snapshot == NULL) return NULL;
+        if (p->state == NULL) return NULL;
         mem_zero(p->state, p->state_size);
-        mem_zero(p->snapshot, p->state_size);
     }
     if (!reg_copy_deps(r, p)) return NULL;
     r->plugins[r->count++] = p;
     return p;
 }
 
+#if PLUGIN_HOT_RELOAD
 /* Resolves plugin_get_desc out of a module. A function pointer is not a data
    pointer in C; the platform hands back a void* and the conversion goes
-   through memcpy so no cast between incompatible pointer types is written
-   (CLAUDE.md section 5 type-punning rule). */
-static PluginDesc* module_desc(Module* m) {
-    void* sym = platform_dll_symbol(m, "plugin_get_desc");
-    if (sym == NULL) return NULL;
+   through memcpy so no cast between incompatible pointer types is written. */
+typedef struct DescCall {
+    Module*     m;
+    PluginDesc* desc;
+} DescCall;
+
+static b32 desc_call_body(void* user) {
+    DescCall* c = (DescCall*)user;
+    void* sym = platform_dll_symbol(c->m, "plugin_get_desc");
+    if (sym == NULL) return 0;
     PluginDesc* (*get_desc)(void) = NULL;
     mem_copy(&get_desc, &sym, sizeof get_desc);
-    return get_desc();
+    c->desc = get_desc();
+    return c->desc != NULL;
+}
+
+static PluginDesc* module_desc(Module* m) {
+    DescCall c;
+    c.m = m;
+    c.desc = NULL;
+    /* The export itself is plugin code: run it under the same dev fault
+       boundary as every other call into a module. */
+    const b32 rc = seh_call(desc_call_body, &c);
+    if (rc <= 0) return NULL;
+    return c.desc;
 }
 
 Plugin* plugin_load(PluginRegistry* r, Str path) {
@@ -308,7 +336,9 @@ Plugin* plugin_load(PluginRegistry* r, Str path) {
     /* The first load copies too: a mapped DLL cannot be overwritten on
        Windows, so loading the original would lock it against the rebuild that
        a hot-reload workflow exists for. The original stays the mtime source
-       and the reload's copy source (invariant 3). */
+       and the reload's copy source. Remember the mtime before the copy: if
+       the writer replaces the file mid-copy, the next poll still reloads. */
+    const i64 mtime_before = platform_fs_mtime_ns(path);
     Str copy_path;
     PluginDesc* desc = NULL;
     Module* m = reg_load_copy(r, path, &copy_path, &desc);
@@ -331,7 +361,14 @@ Plugin* plugin_load(PluginRegistry* r, Str path) {
     p->path = copy_path;
     p->path_is_copy = 1;
     p->original = str_dup(r->cfg.alloc, path);
-    p->mtime_ns = (u64)platform_fs_mtime_ns(path);
+    if (p->original.ptr == NULL && path.len != 0) {
+        platform_dll_unload(m);
+        p->module = NULL;
+        platform_fs_delete(p->path);
+        reg_free_plugin(r, p);
+        return NULL;
+    }
+    p->mtime_ns = mtime_before >= 0 ? (u64)mtime_before : 0;
     if (reg_finish_load(r, p, path_buf) == NULL) {
         platform_dll_unload(m);
         p->module = NULL;
@@ -342,6 +379,7 @@ Plugin* plugin_load(PluginRegistry* r, Str path) {
     }
     return p;
 }
+#endif /* PLUGIN_HOT_RELOAD */
 
 Plugin* plugin_add_static(PluginRegistry* r, const PluginDesc* desc) {
     ASSERT(r != NULL && desc != NULL);
@@ -396,11 +434,19 @@ static b32 sub_call_body(void* user) {
     return 1;
 }
 
+static void reg_mark_faulted(Plugin* p) {
+    __atomic_store_n(&p->faulted, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->needs_cleanup, 1, __ATOMIC_RELEASE);
+}
+
 static void api_event_trampoline(ThreadCtx* ctx, const EventType* t, const void* payload,
                                  void* user) {
     PluginSub* sub = (PluginSub*)user;
     Plugin* p = sub->p;
-    if (!sub->active || p->faulted || p->desc == NULL) return;
+    if (!sub->active || __atomic_load_n(&p->faulted, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&p->live, __ATOMIC_ACQUIRE) || p->desc == NULL) {
+        return;
+    }
     SubCall c;
     c.sub = sub;
     c.ctx = ctx;
@@ -410,7 +456,7 @@ static void api_event_trampoline(ThreadCtx* ctx, const EventType* t, const void*
         char msg[192];
         snprintf(msg, sizeof msg, "%s: event handler faulted", p->name);
         reg_log(p->reg, PLUGIN_LOG_ERROR, "plugin", msg);
-        p->faulted = 1;
+        reg_mark_faulted(p);
     }
 }
 
@@ -420,6 +466,7 @@ static b32 api_event_subscribe(EngineAPI* api, EventType* t, PluginEventFn fn, v
     if (p->sub_count >= PLUGIN_MAX_SUBS) return 0;
     PluginSub* sub = &p->subs[p->sub_count];
     sub->p = p;
+    sub->type = t;
     sub->fn = fn;
     sub->user = user;
     sub->active = 1;
@@ -477,7 +524,10 @@ static void api_job_trampoline(ThreadCtx* ctx, void* payload) {
     mem_copy(&j, payload, sizeof j);
     if (j == NULL) return;
     Plugin* p = j->p;
-    if (p->live && !p->faulted && j->fn != NULL) {
+    const b32 runnable = __atomic_load_n(&p->live, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&p->cancelling, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&p->faulted, __ATOMIC_ACQUIRE);
+    if (runnable && j->fn != NULL) {
         JobCall c;
         c.fn = j->fn;
         c.ctx = ctx;
@@ -486,7 +536,7 @@ static void api_job_trampoline(ThreadCtx* ctx, void* payload) {
             char msg[192];
             snprintf(msg, sizeof msg, "%s: job faulted", p->name);
             reg_log(p->reg, PLUGIN_LOG_ERROR, "plugin", msg);
-            p->faulted = 1;
+            reg_mark_faulted(p);
         }
     }
     mem_free(p->reg->cfg.alloc, j, sizeof *j, 16);
@@ -496,7 +546,11 @@ static b32 api_job_submit(EngineAPI* api, void (*fn)(ThreadCtx*, void*), const v
                           usize size) {
     Plugin* p = api_plugin(api);
     if (p->reg->cfg.jobs == NULL || fn == NULL || size > JOBS_PAYLOAD_MAX) return 0;
-    if (!p->live) return 0;
+    if (!__atomic_load_n(&p->live, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&p->cancelling, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&p->faulted, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
     PluginJob* j = (PluginJob*)mem_alloc(p->reg->cfg.alloc, sizeof *j, 16);
     if (j == NULL) return 0;
     j->p = p;
@@ -516,7 +570,9 @@ static b32 api_job_submit(EngineAPI* api, void (*fn)(ThreadCtx*, void*), const v
 
 static b32 api_job_cancelled(EngineAPI* api) {
     Plugin* p = api_plugin(api);
-    return !p->live || p->faulted;
+    return !__atomic_load_n(&p->live, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&p->cancelling, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&p->faulted, __ATOMIC_ACQUIRE);
 }
 
 static void api_create(Plugin* p) {
@@ -542,6 +598,7 @@ static void api_create(Plugin* p) {
 typedef struct CallInit {
     Plugin* p;
     void*   state;
+    void*   old_state;
 } CallInit;
 
 static b32 call_init_body(void* user) {
@@ -549,9 +606,10 @@ static b32 call_init_body(void* user) {
     return c->p->desc->init(&c->p->api, c->state);
 }
 
+#if PLUGIN_HOT_RELOAD
 static b32 call_on_reload_body(void* user) {
     CallInit* c = (CallInit*)user;
-    return c->p->desc->on_reload(&c->p->api, c->p->state, c->state);
+    return c->p->desc->on_reload(&c->p->api, c->old_state, c->state);
 }
 
 typedef struct CallMigrate {
@@ -565,6 +623,7 @@ static b32 call_migrate_body(void* user) {
     CallMigrate* c = (CallMigrate*)user;
     return c->p->desc->migrate(c->old_state, c->old_version, c->new_state);
 }
+#endif
 
 typedef struct CallUpdate {
     Plugin*   p;
@@ -593,7 +652,7 @@ static b32 reg_call_soft(Plugin* p, SehCallFn fn, void* user, const char* what) 
         char msg[192];
         snprintf(msg, sizeof msg, "%s: %s faulted", p->name, what);
         reg_log(p->reg, PLUGIN_LOG_ERROR, "plugin", msg);
-        p->faulted = 1;
+        reg_mark_faulted(p);
         return 0;
     }
     if (rc == 0) {
@@ -609,58 +668,137 @@ static b32 reg_call_soft(Plugin* p, SehCallFn fn, void* user, const char* what) 
 
 static void reg_unbind(PluginRegistry* r, Plugin* p);
 
-static b32 reg_start(PluginRegistry* r, Plugin* p) {
-    if (p->started) return 1;
-    if (p->faulted) return 0;
-    /* Dependencies first: their services must exist before this plugin's init
-       looks them up. */
-    for (u32 i = 0; i < p->dep_count; ++i) {
-        Plugin* d = plugin_find(r, p->dep_names[i]);
-        if (d == NULL) {
-            char msg[192];
-            snprintf(msg, sizeof msg, "%s: missing dependency '%s'", p->name, p->dep_names[i]);
-            reg_log(r, PLUGIN_LOG_ERROR, "plugin", msg);
-            p->faulted = 1;
-            return 0;
-        }
-        if (!reg_start(r, d)) return 0;
+/* Index of a loaded plugin by name, or r->count when absent. */
+static u32 reg_plugin_index(const PluginRegistry* r, const char* name) {
+    for (u32 i = 0; i < r->count; ++i) {
+        if (strcmp(r->plugins[i]->name, name) == 0) return i;
     }
+    return r->count;
+}
+
+/* Dependency order without recursion: repeatedly place plugins whose known
+   dependencies are placed. Missing dependencies impose no order constraint
+   (start reports them); if a cycle stalls progress, the remaining plugins are
+   appended in load order and start faults them because a dependency is not
+   started. */
+static u32 reg_order(PluginRegistry* r, Plugin** out) {
+    b32 placed[PLUGIN_MAX_PLUGINS];
+    mem_zero(placed, sizeof placed);
+    u32 n = 0;
+    while (n < r->count) {
+        b32 progress = 0;
+        for (u32 i = 0; i < r->count; ++i) {
+            if (placed[i]) continue;
+            Plugin* p = r->plugins[i];
+            b32 deps_ok = 1;
+            for (u32 d = 0; d < p->dep_count; ++d) {
+                const u32 di = reg_plugin_index(r, p->dep_names[d]);
+                if (di < r->count && !placed[di]) {
+                    deps_ok = 0;
+                    break;
+                }
+            }
+            if (!deps_ok) continue;
+            out[n++] = p;
+            placed[i] = 1;
+            progress = 1;
+        }
+        if (!progress) {
+            for (u32 i = 0; i < r->count; ++i) {
+                if (!placed[i]) {
+                    out[n++] = r->plugins[i];
+                    placed[i] = 1;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+static b32 reg_init_one(PluginRegistry* r, Plugin* p) {
+    if (p->started) return 1;
+    if (__atomic_load_n(&p->faulted, __ATOMIC_ACQUIRE)) return 0;
     api_create(p);
     if (p->state_size != 0) mem_zero(p->state, p->state_size);
     CallInit c;
     c.p = p;
     c.state = p->state;
+    c.old_state = NULL;
     if (!reg_call_soft(p, call_init_body, &c, "init")) {
         /* init failing is a fault for this plugin: it is skipped from then on,
            and its half-created bindings are removed. */
         reg_unbind(r, p);
-        p->faulted = 1;
+        __atomic_store_n(&p->faulted, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&p->needs_cleanup, 0, __ATOMIC_RELEASE);
         return 0;
     }
     p->started = 1;
-    if (p->state_size != 0) mem_copy(p->snapshot, p->state, p->state_size);
     return 1;
 }
 
 b32 plugin_start_all(PluginRegistry* r) {
     ASSERT(r != NULL);
+    Plugin* order[PLUGIN_MAX_PLUGINS];
+    const u32 n = reg_order(r, order);
     b32 ok = 1;
-    for (u32 i = 0; i < r->count; ++i) {
-        if (!reg_start(r, r->plugins[i])) ok = 0;
+    for (u32 i = 0; i < n; ++i) {
+        Plugin* p = order[i];
+        if (p->started || __atomic_load_n(&p->faulted, __ATOMIC_ACQUIRE)) continue;
+        b32 deps_ready = 1;
+        for (u32 d = 0; d < p->dep_count; ++d) {
+            Plugin* dep = plugin_find(r, p->dep_names[d]);
+            if (dep == NULL) {
+                char msg[192];
+                snprintf(msg, sizeof msg, "%s: missing dependency '%s'", p->name,
+                         p->dep_names[d]);
+                reg_log(r, PLUGIN_LOG_ERROR, "plugin", msg);
+                deps_ready = 0;
+                break;
+            }
+            if (!dep->started) {
+                char msg[192];
+                snprintf(msg, sizeof msg, "%s: dependency '%s' did not start", p->name,
+                         p->dep_names[d]);
+                reg_log(r, PLUGIN_LOG_ERROR, "plugin", msg);
+                deps_ready = 0;
+                break;
+            }
+        }
+        if (!deps_ready) {
+            __atomic_store_n(&p->faulted, 1, __ATOMIC_RELEASE);
+            ok = 0;
+            continue;
+        }
+        if (!reg_init_one(r, p)) ok = 0;
     }
     return ok;
 }
 
 void plugin_update_all(PluginRegistry* r, ThreadCtx* ctx, f32 dt) {
     ASSERT(r != NULL);
+    /* Deferred quarantine: a worker-side fault cannot touch the bus/services
+       itself, so the frame thread unbinds it here. */
     for (u32 i = 0; i < r->count; ++i) {
         Plugin* p = r->plugins[i];
-        if (!p->started || p->faulted) continue;
+        if (__atomic_load_n(&p->needs_cleanup, __ATOMIC_ACQUIRE)) {
+            reg_unbind(r, p);
+            __atomic_store_n(&p->needs_cleanup, 0, __ATOMIC_RELEASE);
+        }
+    }
+    Plugin* order[PLUGIN_MAX_PLUGINS];
+    const u32 n = reg_order(r, order);
+    for (u32 i = 0; i < n; ++i) {
+        Plugin* p = order[i];
+        if (!p->started || __atomic_load_n(&p->faulted, __ATOMIC_ACQUIRE)) continue;
         CallUpdate c;
         c.p = p;
         c.ctx = ctx;
         c.dt = dt;
         reg_call_soft(p, call_update_body, &c, "update");
+        if (__atomic_load_n(&p->needs_cleanup, __ATOMIC_ACQUIRE)) {
+            reg_unbind(r, p);
+            __atomic_store_n(&p->needs_cleanup, 0, __ATOMIC_RELEASE);
+        }
     }
 }
 
@@ -673,7 +811,51 @@ static void reg_unbind(PluginRegistry* r, Plugin* p) {
     p->sub_count = 0;
 }
 
+typedef struct BindingSnapshot {
+    PluginSub subs[PLUGIN_MAX_SUBS];
+    u32 sub_count;
+    ServiceBindingSnapshot svc[PLUGIN_MAX_SERVICE_BINDINGS];
+    u32 svc_count;
+} BindingSnapshot;
+
+MAYBE_UNUSED static b32 reg_snapshot_bindings(PluginRegistry* r, Plugin* p, BindingSnapshot* s) {
+    mem_zero(s, sizeof *s);
+    s->sub_count = p->sub_count;
+    if (s->sub_count != 0) {
+        mem_copy(s->subs, p->subs, (usize)s->sub_count * sizeof(PluginSub));
+    }
+    return services_snapshot_owner(r->services, p->owner, s->svc,
+                                   PLUGIN_MAX_SERVICE_BINDINGS, &s->svc_count);
+}
+
+MAYBE_UNUSED static void reg_restore_bindings(PluginRegistry* r, Plugin* p, const BindingSnapshot* s) {
+    for (u32 i = 0; i < PLUGIN_MAX_SUBS; ++i) p->subs[i].active = 0;
+    if (s->sub_count != 0) {
+        mem_copy(p->subs, s->subs, (usize)s->sub_count * sizeof(PluginSub));
+    }
+    p->sub_count = s->sub_count;
+    for (u32 i = 0; i < p->sub_count; ++i) {
+        PluginSub* sub = &p->subs[i];
+        if (!sub->active || sub->type == NULL || r->cfg.events == NULL ||
+            !event_subscribe(r->cfg.events, sub->type, api_event_trampoline, sub, p->owner)) {
+            sub->active = 0;
+        }
+    }
+    for (u32 i = 0; i < s->svc_count; ++i) {
+        const ServiceBindingSnapshot* e = &s->svc[i];
+        if (e->has_vtable) {
+            (void)services_register(r->services, e->name, e->version, e->vtable, p->owner);
+        }
+        if (e->has_change) {
+            (void)services_on_change(r->services, e->name, e->version, e->change,
+                                     e->change_user, p->owner);
+        }
+    }
+}
+
 /* ---- reload ---- */
+
+#if PLUGIN_HOT_RELOAD
 
 /* The one copy-load-resolve path, shared by the first load and every reload:
    copy the DLL under a unique name (invariant 3), load the copy, resolve the
@@ -705,15 +887,30 @@ static Module* reg_load_copy(PluginRegistry* r, Str original, Str* copy_path,
     return m;
 
 fail:
+    if (path.ptr != NULL) platform_fs_delete(path);
     str_free(r->cfg.alloc, path);
     return NULL;
 }
 
+/* Reload compatibility rules that do not need an ABI change: name and the
+   dependency set identify the plugin across generations. */
+static b32 reg_reload_identity_ok(const Plugin* p, const PluginDesc* d) {
+    if (d->name == NULL || strcmp(p->name, d->name) != 0) return 0;
+    u32 i = 0;
+    for (; i < PLUGIN_MAX_DEPS; ++i) {
+        const char* dep = d->deps[i];
+        if (dep == NULL) break;
+        if (i >= p->dep_count || strcmp(p->dep_names[i], dep) != 0) return 0;
+    }
+    if (i != p->dep_count) return 0;
+    return 1;
+}
+
 b32 plugin_reload(PluginRegistry* r, Plugin* p, ThreadCtx* ctx) {
     ASSERT(r != NULL && p != NULL);
-    (void)ctx;
     if (p->is_static || p->module == NULL) return 0; /* static plugins do not reload */
 
+    const i64 mtime_before = platform_fs_mtime_ns(p->original);
     Str copy_path;
     copy_path.ptr = NULL;
     copy_path.len = 0;
@@ -725,50 +922,70 @@ b32 plugin_reload(PluginRegistry* r, Plugin* p, ThreadCtx* ctx) {
         reg_log(r, PLUGIN_LOG_WARN, "plugin", msg);
         return 0;
     }
+    if (!reg_reload_identity_ok(p, new_desc)) {
+        char msg[192];
+        snprintf(msg, sizeof msg, "%s: reload changed plugin name or dependencies", p->name);
+        reg_log(r, PLUGIN_LOG_ERROR, "plugin", msg);
+        platform_dll_unload(new_module);
+        platform_fs_delete(copy_path);
+        str_free(r->cfg.alloc, copy_path);
+        return 0;
+    }
 
-    /* A new state buffer is allocated at the NEW desc's size. A version change
-       may have resized DemoState; copying the old buffer at the new size would
-       read past it, so the old bytes are copied only when the sizes agree and
-       migrate (which knows both versions) fills the rest. The live state
-       stays untouched until the new one is proven good. */
     const usize new_state_size = new_desc->state_size;
     void* new_state = NULL;
+    void* old_copy = NULL;
     if (new_state_size != 0) {
         new_state = mem_alloc(r->cfg.alloc, new_state_size, 16);
-        if (new_state == NULL) {
-            platform_dll_unload(new_module);
-            str_free(r->cfg.alloc, copy_path);
-            return 0;
-        }
+        if (new_state == NULL) goto fail_pre;
         mem_zero(new_state, new_state_size);
         if (new_state_size == p->state_size && p->state != NULL) {
             mem_copy(new_state, p->state, new_state_size);
         }
     }
+    /* Pass a copy of the live state to migrate/on_reload: a failing call may
+       have modified old_state, and rollback still needs the exact pre-reload
+       state. The live buffer is only replaced after full success. */
+    if (p->state_size != 0) {
+        old_copy = mem_alloc(r->cfg.alloc, p->state_size, 16);
+        if (old_copy == NULL) goto fail_pre;
+        mem_copy(old_copy, p->state, p->state_size);
+    }
 
-    /* Background jobs must finish before the old code is left behind
-       (invariant 2): a queued job holds the plugin's function pointer. The
-       trampoline checks `live`, so a job that starts after this point runs
-       nothing; the wait is for the ones already inside the plugin. */
-    if (r->cfg.jobs != NULL) jobs_wait_idle(r->cfg.jobs, ctx);
+    BindingSnapshot old_bind;
+    if (!reg_snapshot_bindings(r, p, &old_bind)) goto fail_pre;
 
-    /* Bindings go before the old code is left behind: a subscription that
-       still pointed at the old module would be called after it is unloaded. */
+    /* Cancel and drain the old generation's jobs before its module can go. */
+    __atomic_store_n(&p->cancelling, 1, __ATOMIC_RELEASE);
+    if (r->cfg.jobs != NULL) {
+        jobs_wait_idle(r->cfg.jobs, ctx != NULL ? ctx : platform_thread_ctx());
+    }
+
+    /* Old bindings leave the bus/services now; they are in old_bind for a
+       rollback. New bindings registered by on_reload use the same owner. */
     reg_unbind(r, p);
 
     PluginDesc* old_desc = p->desc;
     Module* old_module = p->module;
     Str old_path = p->path;
     const u32 old_version = p->version;
-    const b32 old_copy = p->path_is_copy;
+    const b32 old_copy_path = p->path_is_copy;
+    const b32 old_faulted = __atomic_load_n(&p->faulted, __ATOMIC_ACQUIRE);
+    const b32 old_cleanup = __atomic_load_n(&p->needs_cleanup, __ATOMIC_ACQUIRE);
+    const b32 old_started = p->started;
+    const usize old_state_size = p->state_size;
+    void* old_state_ptr = p->state;
 
-    /* Swap in the new module so the API calls below route to it. The owner id
-       does not change: the plugin is the same plugin across a reload. */
     p->desc = new_desc;
     p->module = new_module;
     p->path = copy_path;
     p->path_is_copy = 1;
     p->version = new_desc->version;
+    p->state = new_state;
+    p->state_size = new_state_size;
+    __atomic_store_n(&p->faulted, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->cancelling, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->needs_cleanup, 0, __ATOMIC_RELEASE);
     api_create(p);
 
     b32 ok = 1;
@@ -779,7 +996,7 @@ b32 plugin_reload(PluginRegistry* r, Plugin* p, ThreadCtx* ctx) {
         } else {
             CallMigrate m;
             m.p = p;
-            m.old_state = p->state;
+            m.old_state = old_copy;
             m.old_version = old_version;
             m.new_state = new_state;
             ok = reg_call_soft(p, call_migrate_body, &m, "migrate");
@@ -793,48 +1010,63 @@ b32 plugin_reload(PluginRegistry* r, Plugin* p, ThreadCtx* ctx) {
             CallInit c;
             c.p = p;
             c.state = new_state;
+            c.old_state = old_copy;
             ok = reg_call_soft(p, call_on_reload_body, &c, "on_reload");
         }
     }
 
     if (!ok) {
-        /* Roll back (invariant 4): the old state is restored from the
-           snapshot, the old module is still loaded, and the new copy is
-           discarded. A failed reload is not a fault of the live plugin. */
+        /* Cancel/drain anything the failed new module submitted, then remove
+           its bindings before its module and state are freed. */
+        __atomic_store_n(&p->cancelling, 1, __ATOMIC_RELEASE);
+        if (r->cfg.jobs != NULL) {
+            jobs_wait_idle(r->cfg.jobs, ctx != NULL ? ctx : platform_thread_ctx());
+        }
+        reg_unbind(r, p);
+
         p->desc = old_desc;
         p->module = old_module;
         p->path = old_path;
-        p->path_is_copy = old_copy;
+        p->path_is_copy = old_copy_path;
         p->version = old_version;
-        p->faulted = 0;
+        p->state = old_state_ptr;
+        p->state_size = old_state_size;
+        p->started = old_started;
+        __atomic_store_n(&p->faulted, old_faulted, __ATOMIC_RELEASE);
+        __atomic_store_n(&p->needs_cleanup, old_cleanup, __ATOMIC_RELEASE);
+        __atomic_store_n(&p->cancelling, 0, __ATOMIC_RELEASE);
         api_create(p);
-        if (p->state_size != 0) mem_copy(p->state, p->snapshot, p->state_size);
+        reg_restore_bindings(r, p, &old_bind);
+
         if (new_state != NULL) mem_free(r->cfg.alloc, new_state, new_state_size, 16);
+        if (old_copy != NULL) mem_free(r->cfg.alloc, old_copy, old_state_size, 16);
         platform_dll_unload(new_module);
+        platform_fs_delete(copy_path);
         str_free(r->cfg.alloc, copy_path);
         reg_log(r, PLUGIN_LOG_WARN, "plugin", "reload rolled back");
         return 0;
     }
 
     /* Commit: the new state replaces the live one, its bindings are live, and
-       only now is the old module unloaded (invariant 5). The snapshot follows
-       the new size, and the old buffer is freed at the old one. */
-    if (p->snapshot != NULL) mem_free(r->cfg.alloc, p->snapshot, p->state_size, 16);
-    p->snapshot = NULL;
-    if (p->state != NULL) mem_free(r->cfg.alloc, p->state, p->state_size, 16);
-    p->state = new_state;
-    p->state_size = new_state_size;
-    if (p->state_size != 0) {
-        p->snapshot = mem_alloc(r->cfg.alloc, p->state_size, 16);
-        if (p->snapshot != NULL) mem_copy(p->snapshot, p->state, p->state_size);
-    }
+       only now is the old module unloaded. */
+    if (old_copy != NULL) mem_free(r->cfg.alloc, old_copy, old_state_size, 16);
+    if (old_state_ptr != NULL) mem_free(r->cfg.alloc, old_state_ptr, old_state_size, 16);
+    __atomic_store_n(&p->needs_cleanup, 0, __ATOMIC_RELEASE);
     if (old_module != NULL) platform_dll_unload(old_module);
-    if (old_copy) platform_fs_delete(old_path);
+    if (old_copy_path) platform_fs_delete(old_path);
     str_free(r->cfg.alloc, old_path);
-    p->mtime_ns = (u64)platform_fs_mtime_ns(p->original);
+    p->mtime_ns = mtime_before >= 0 ? (u64)mtime_before : 0;
     ++p->gen;
     ++r->reloads;
     return 1;
+
+fail_pre:
+    if (old_copy != NULL) mem_free(r->cfg.alloc, old_copy, p->state_size, 16);
+    if (new_state != NULL) mem_free(r->cfg.alloc, new_state, new_state_size, 16);
+    platform_dll_unload(new_module);
+    platform_fs_delete(copy_path);
+    str_free(r->cfg.alloc, copy_path);
+    return 0;
 }
 
 u32 plugin_reload_check(PluginRegistry* r, ThreadCtx* ctx) {
@@ -855,25 +1087,49 @@ u32 plugin_reload_check(PluginRegistry* r, ThreadCtx* ctx) {
     return reloaded;
 }
 
+#endif /* PLUGIN_HOT_RELOAD */
+
+#if !PLUGIN_HOT_RELOAD
+/* Static-plugin build: the public hot-reload entry points exist as refusals so
+   a host compiled against the same header links without dead declarations. */
+Plugin* plugin_load(PluginRegistry* r, Str path) {
+    (void)r;
+    (void)path;
+    return NULL;
+}
+
+u32 plugin_reload_check(PluginRegistry* r, ThreadCtx* ctx) {
+    (void)r;
+    (void)ctx;
+    return 0;
+}
+
+b32 plugin_reload(PluginRegistry* r, Plugin* p, ThreadCtx* ctx) {
+    (void)r;
+    (void)ctx;
+    (void)p;
+    return 0;
+}
+#endif
+
 /* ---- unload ---- */
 
 void plugin_unload(PluginRegistry* r, Plugin* p) {
     ASSERT(r != NULL && p != NULL);
-    /* A queued job's trampoline reads `live` before calling plugin code, and
-       the pool is drained so nothing already running outlives the unload. */
-    p->live = 0;
-    /* The unload runs at the frame barrier, which is where a context exists;
-       without one the pool cannot be helped and is not drained (the M8 tests
-       cover the drained path - the job test always has a context). */
+    /* A queued job's trampoline reads live/cancelling before calling plugin
+       code. Cancel first, drain the owner pool, then free the record; a
+       context is only an optimization for helping, the workers still drain. */
+    __atomic_store_n(&p->live, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->cancelling, 1, __ATOMIC_RELEASE);
     ThreadCtx* ctx = platform_thread_ctx();
-    if (r->cfg.jobs != NULL && ctx != NULL) jobs_wait_idle(r->cfg.jobs, ctx);
-    if (p->started && !p->faulted && p->desc != NULL) {
+    if (r->cfg.jobs != NULL) jobs_wait_idle(r->cfg.jobs, ctx);
+    if (p->started && !__atomic_load_n(&p->faulted, __ATOMIC_ACQUIRE) && p->desc != NULL) {
         reg_call_soft(p, call_shutdown_body, p, "shutdown");
     }
     reg_unbind(r, p);
     if (p->module != NULL) platform_dll_unload(p->module);
     p->module = NULL;
-    if (p->path_is_copy) platform_fs_delete(p->path);
+    if (p->path_is_copy) (void)platform_fs_delete(p->path);
 
     for (u32 i = 0; i < r->count; ++i) {
         if (r->plugins[i] == p) {
@@ -887,7 +1143,11 @@ void plugin_unload(PluginRegistry* r, Plugin* p) {
 
 void plugin_unload_all(PluginRegistry* r) {
     ASSERT(r != NULL);
-    while (r->count > 0) plugin_unload(r, r->plugins[r->count - 1]);
+    /* Shutdown in reverse dependency order: dependents release services and
+       callbacks before the providers they rely on go away. */
+    Plugin* order[PLUGIN_MAX_PLUGINS];
+    const u32 n = reg_order(r, order);
+    for (u32 i = n; i > 0; --i) plugin_unload(r, order[i - 1]);
 }
 
 /* ---- queries ---- */

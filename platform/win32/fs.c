@@ -6,9 +6,10 @@
 #include "base/str.h"
 #include "platform/platform.h"
 
-/* Filesystem. Paths arrive as UTF-8 (CLAUDE.md section 5) and convert to
-   UTF-16 here, at the boundary, using the \\?\ long-path form so the 260-char
-   MAX_PATH limit does not apply (ROADMAP M2 tests cover a >260 char path). */
+/* Filesystem. Paths arrive as UTF-8 and convert to UTF-16 here, at the
+   boundary, using the \\?\ long-path form so the 260-char MAX_PATH limit does
+   not apply. Normalization happens before the prefix because \\?\ disables the
+   Win32 path normalizer. */
 
 #define FS_MAX_PATH_CHARS 32768
 
@@ -17,46 +18,51 @@ typedef struct WidePath {
     usize len; /* in wchar_t, excluding the NUL */
 } WidePath;
 
-/* Relative paths are made absolute: the \\?\ prefix disables all Win32 path
-   normalization, which includes resolving against the current directory. */
+/* Paths are normalized (separators, '.', '..', relative resolution) before
+   the \\?\ prefix is added. UNC gets \\?\UNC\..., and an already extended path
+   is passed through without a second prefix. */
 static b32 fs_to_wide(Str path, WidePath* out) {
     if (path.len == 0 || path.len >= 16000) return 0;
     wchar_t rel[FS_MAX_PATH_CHARS];
     const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.ptr, (int)path.len, rel,
                                       (int)ARRAY_COUNT(rel) - 1);
     if (n <= 0) return 0;
-    /* With an explicit length MultiByteToWideChar does not terminate, and the
-       next calls take a NUL-terminated string: terminate here or they read
-       stack garbage past the path. */
     rel[n] = L'\0';
 
-    /* The \\?\ prefix disables every form of path normalization, including the
-       forward-slash translation the plain Win32 calls do, so normalize here:
-       the engine treats '/' as the separator on every platform. */
     for (int i = 0; i < n; ++i) {
         if (rel[i] == L'/') rel[i] = L'\\';
     }
 
-    if (n >= 3 && rel[1] == L':' && (rel[2] == L'\\' || rel[2] == L'/')) {
-        out->buf[0] = L'\\';
-        out->buf[1] = L'\\';
-        out->buf[2] = L'?';
-        out->buf[3] = L'\\';
-        mem_copy(out->buf + 4, rel, (usize)n * sizeof(wchar_t));
-        out->len = (usize)n + 4;
-    } else {
-        /* Not absolute: let the OS resolve it against the process directory,
-           then prefix. GetFullPathNameW is still a boundary operation. */
-        wchar_t full[FS_MAX_PATH_CHARS];
-        const DWORD m = GetFullPathNameW(rel, (DWORD)ARRAY_COUNT(full), full, NULL);
-        if (m == 0 || m >= ARRAY_COUNT(full)) return 0;
-        out->buf[0] = L'\\';
-        out->buf[1] = L'\\';
-        out->buf[2] = L'?';
-        out->buf[3] = L'\\';
-        mem_copy(out->buf + 4, full, (usize)m * sizeof(wchar_t));
-        out->len = (usize)m + 4;
+    if (n >= 4 && rel[0] == L'\\' && rel[1] == L'\\' && rel[2] == L'?' && rel[3] == L'\\') {
+        if ((usize)n >= FS_MAX_PATH_CHARS) return 0;
+        mem_copy(out->buf, rel, ((usize)n + 1) * sizeof(wchar_t));
+        out->len = (usize)n;
+        return 1;
     }
+
+    wchar_t full[FS_MAX_PATH_CHARS];
+    const DWORD m = GetFullPathNameW(rel, (DWORD)ARRAY_COUNT(full), full, NULL);
+    if (m == 0 || m >= ARRAY_COUNT(full)) return 0;
+
+    static const wchar_t k_prefix[] = L"\\\\?\\";
+    static const wchar_t k_unc[] = L"\\\\?\\UNC\\";
+    usize prefix_len;
+    const wchar_t* body;
+    usize body_len;
+    if (m >= 2 && full[0] == L'\\' && full[1] == L'\\') {
+        mem_copy(out->buf, k_unc, 8 * sizeof(wchar_t));
+        prefix_len = 8;
+        body = full + 2;
+        body_len = (usize)m - 2;
+    } else {
+        mem_copy(out->buf, k_prefix, 4 * sizeof(wchar_t));
+        prefix_len = 4;
+        body = full;
+        body_len = (usize)m;
+    }
+    if (prefix_len + body_len >= FS_MAX_PATH_CHARS) return 0;
+    mem_copy(out->buf + prefix_len, body, body_len * sizeof(wchar_t));
+    out->len = prefix_len + body_len;
     out->buf[out->len] = L'\0';
     return 1;
 }

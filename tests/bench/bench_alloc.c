@@ -3,7 +3,7 @@
 #include "base/rng.h"
 #include "tests/bench/bench.h"
 
-/* M1 benchmarks (ROADMAP M1 step 9): arena alloc against the ARCHITECTURE
+/* Benchmarks: arena alloc against the performance
    section 4 reference, TLSF and pool printed for the record. */
 
 static void bench_arena_alloc(void* arg, usize iters) {
@@ -48,5 +48,5 @@ int main(void) {
     bench_report("pool alloc+free (64 B)", bench_pool_alloc_free, &pool, 1000000, 0.0);
     pool_destroy(&pool);
     arena_destroy(&arena);
-    return 0;
+    return bench_failed();
 }

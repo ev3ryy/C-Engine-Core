@@ -1,5 +1,5 @@
 /* The core is one unity translation unit: every module's .c is included here
-   in dependency order, base first (CLAUDE.md section 3).
+   in dependency order, base first.
 
    Base and alloc are portable; the platform backend is chosen at build time.
    platform/thread_ctx.c is portable too (it is alloc types), so it lives with
@@ -22,6 +22,7 @@
 #include "platform/input.c"
 
 #if defined(_WIN32)
+#include "platform/win32/crash.c"
 #include "platform/win32/dll.c"
 #include "platform/win32/error.c"
 #include "platform/win32/fs.c"
@@ -33,6 +34,7 @@
 #include "platform/win32/vm.c"
 #include "platform/win32/window.c"
 #else
+#include "platform/linux_headless/crash.c"
 #include "platform/linux_headless/dll.c"
 #include "platform/linux_headless/fs.c"
 #include "platform/linux_headless/misc.c"
@@ -43,19 +45,18 @@
 #include "platform/linux_headless/window.c"
 #endif
 
-/* core/ sits above platform and below host (ROADMAP appendix A). */
+/* core/ sits above platform and below host. */
 #include "core/profiler.c"
 #include "core/slotmap.c"
 #include "core/events.c"
 
-/* jobs/ sits next to core: same layer, needs platform's threads and wait/wake
-   (ROADMAP M5). counter.c before jobs.c because jobs.c queues continuations. */
+/* jobs/ sits next to core: same layer, needs platform's threads and wait/wake. counter.c before jobs.c because jobs.c queues continuations. */
 #include "jobs/counter.c"
 #include "jobs/jobs.c"
 #include "jobs/parallel_for.c"
 
-/* plugin/ sits above jobs and core, below host (ROADMAP appendix A). seh.c is
-   the dev-only SEH wrapper (CLAUDE.md section 5). */
+/* plugin/ sits above jobs and core, below host. seh.c is
+   the dev-only SEH wrapper. */
 #include "plugin/services.c"
 #include "plugin/seh.c"
 #include "plugin/plugin.c"

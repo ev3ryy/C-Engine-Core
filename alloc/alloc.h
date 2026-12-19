@@ -5,11 +5,11 @@
 #include "base/types.h"
 #include "platform/vm.h"
 
-/* The alloc module's single public header (CLAUDE.md section 4).
+/* The alloc module's single public header.
 
-   Layering exception, approved before M1 (ROADMAP 1.7): the arena, the pool's
-   guard pages and the vm allocator commit OS pages directly through
-   platform/vm.h, so vm sits below the allocators instead of above them. */
+   Layering exception: the arena, the pool's guard pages and the vm allocator
+   commit OS pages directly through platform/vm.h, so vm sits below the
+   allocators instead of above them. */
 
 /* ---- debug support (debug.c) ----
    Poisoned bytes catch use-after-free: through ASan's shadow when ASan is on,
@@ -29,8 +29,9 @@ b32 dbg_report(const char* kind, const char* tag, usize live, usize bytes);
    the arena is the lazy alternative. This is the backing allocator for the
    heap, and what tests use when they want real OS pages. */
 typedef struct AllocVmStats {
-    usize reserved;  /* bytes reserved by live blocks */
-    usize committed; /* bytes committed by live blocks (always equal) */
+    usize reserved;       /* bytes reserved by live blocks */
+    usize committed;      /* bytes committed by live blocks (always equal) */
+    usize peak_committed; /* high-water mark, for per-subsystem budgets */
     usize allocs;
     usize frees;
     const char* tag;
@@ -41,8 +42,8 @@ void      alloc_vm_tag(Allocator* a, const char* tag);
 b32       alloc_vm_report(Allocator* a);
 
 /* ---- arena (arena.c) ----
-   Reserve once, bump-allocate, commit in 64 KB granules on demand
-   (CLAUDE.md section 5). reset rewinds to a mark and decommits the waste
+   Reserve once, bump-allocate, commit in 64 KB granules on demand.
+   reset rewinds to a mark and decommits the waste
    beyond ARENA_KEEP_GRANULES once that much is idle, so a deep frame does not
    leave its pages committed forever. */
 #define ARENA_KEEP_GRANULES 3
@@ -82,8 +83,7 @@ u32    scratch_depth(const Scratch* s);
 
 /* ---- frame (frame.c) ----
    The arena the host resets after the frame barrier. Jobs must never reset it;
-   the job system (M5) adds the assertion that enforces this, the host is the
-   only caller until then. */
+   only the host owns the reset call. */
 typedef struct Frame { Arena arena; } Frame;
 
 b32   frame_init(Frame* f, usize reserve);
@@ -108,7 +108,8 @@ typedef struct Pool {
     b32      guard;
 } Pool;
 
-b32   pool_init(Pool* p, usize block_size, usize align, usize count, b32 guard);void  pool_destroy(Pool* p);
+b32   pool_init(Pool* p, usize block_size, usize align, usize count, b32 guard);
+void  pool_destroy(Pool* p);
 void* pool_alloc(Pool* p);
 void  pool_free(Pool* p, void* block);
 usize pool_avail(const Pool* p);

@@ -7,7 +7,7 @@
 #include "base/mem.h"
 #include "platform/platform.h"
 
-/* Event bus internals (ROADMAP M6).
+/* Event bus internals.
 
    A ring is a byte ring with monotonic counters, the same shape as the
    profiler's record ring: the writer owns `write` and publishes each record
@@ -22,13 +22,11 @@
    The flusher copies a payload out of the ring into `stage` before delivering
    it, because a handler needs one contiguous pointer and a record may wrap.
    `stage` is the bus's own arena, reset at the start of every flush, so memory
-   is bounded by one frame's delivered bytes. ARCHITECTURE section 2 puts the
-   payload in the frame arena; the bus keeps its own arena because the host
-   loop has no arena-reset phase yet (M7/M8 adds it) and a worker's frame arena
-   has no reset point at all, so a frame-arena payload would either grow
-   without a bound or be freed before the next flush.
+   is bounded by one frame's delivered bytes. A worker's frame arena has no
+   reset point at all, so a frame-arena payload would either grow without a
+   bound or be freed before the next flush.
 
-   Type slots are never reused: there is no unregister, and the M8 reload path
+   Type slots are never reused: there is no unregister, and a plugin reload
    only ever adds types, so a queued record's slot always resolves to the type
    that posted it. */
 
@@ -50,7 +48,6 @@ struct Events {
     EvRing*     rings; /* cfg.max_threads; ring 0 is the frame context's */
 
     EventType* types; /* cfg.max_types, never moved once handed out */
-    u64*       ht_hash; /* full id; meaningful where ht_slot != 0 */
     u32*       ht_slot; /* type_slot + 1; 0 = empty */
     u32        ht_mask;
     u32        type_count;
@@ -99,7 +96,7 @@ static void ev_ring_get(const EvRing* r, u64 off, void* dst, usize n) {
 
 static u32 ev_next_pow2(u32 v) {
     u32 p = EV_RING_MIN;
-    while (p < v) p <<= 1;
+    while (p < v && p <= 0x80000000u) p <<= 1;
     return p;
 }
 
@@ -111,27 +108,26 @@ Events* events_init(Allocator* a, const EventsConfig* cfg) {
         cfg = &def;
     }
     if (!mem_is_pow2(cfg->ring_cap) || cfg->ring_cap < EV_RING_MIN || cfg->max_types == 0 ||
-        cfg->max_threads == 0 || cfg->stage_reserve == 0) {
+        cfg->max_types > EVENTS_MAX_TYPES || cfg->max_threads == 0 ||
+        cfg->stage_reserve == 0) {
         return NULL;
     }
-
     Events* ev = (Events*)mem_alloc(a, sizeof *ev, 16);
     if (ev == NULL) return NULL;
     mem_zero(ev, sizeof *ev);
     ev->alloc = a;
     ev->cfg = *cfg;
 
+    const u32 ht_cap = ev_next_pow2(cfg->max_types * 2u);
     ev->rings = (EvRing*)mem_alloc(a, sizeof(EvRing) * cfg->max_threads, 16);
     ev->types = (EventType*)mem_alloc(a, sizeof(EventType) * cfg->max_types, 16);
-    ev->ht_mask = ev_next_pow2(cfg->max_types * 2) - 1;
-    ev->ht_hash = (u64*)mem_alloc(a, sizeof(u64) * (ev->ht_mask + 1), 8);
+    ev->ht_mask = ht_cap - 1;
     ev->ht_slot = (u32*)mem_alloc(a, sizeof(u32) * (ev->ht_mask + 1), 4);
-    if (ev->rings == NULL || ev->types == NULL || ev->ht_hash == NULL || ev->ht_slot == NULL) {
+    if (ev->rings == NULL || ev->types == NULL || ev->ht_slot == NULL) {
         goto fail;
     }
     mem_zero(ev->rings, sizeof(EvRing) * cfg->max_threads);
     mem_zero(ev->types, sizeof(EventType) * cfg->max_types);
-    mem_zero(ev->ht_hash, sizeof(u64) * (ev->ht_mask + 1));
     mem_zero(ev->ht_slot, sizeof(u32) * (ev->ht_mask + 1));
 
     /* Rings live for the bus's whole life: a worker that detaches can leave
@@ -154,7 +150,6 @@ fail:
         mem_free(a, ev->rings, sizeof(EvRing) * cfg->max_threads, 16);
     }
     if (ev->types != NULL) mem_free(a, ev->types, sizeof(EventType) * cfg->max_types, 16);
-    if (ev->ht_hash != NULL) mem_free(a, ev->ht_hash, sizeof(u64) * (ev->ht_mask + 1), 8);
     if (ev->ht_slot != NULL) mem_free(a, ev->ht_slot, sizeof(u32) * (ev->ht_mask + 1), 4);
     mem_free(a, ev, sizeof *ev, 16);
     return NULL;
@@ -163,10 +158,10 @@ fail:
 void events_shutdown(Events* ev) {
     if (ev == NULL) return;
     for (u32 i = 0; i < ev->cfg.max_threads; ++i) {
-        const EvRing* r = &ev->rings[i];
+        EvRing* r = &ev->rings[i];
         /* A live writer would store through a freed ring, and a record still
            in the ring would be lost without a trace. Flush and detach first. */
-        VERIFY(r->claimed == 0);
+        VERIFY(__atomic_load_n(&r->claimed, __ATOMIC_ACQUIRE) == 0);
         VERIFY(__atomic_load_n(&r->write, __ATOMIC_ACQUIRE) ==
                __atomic_load_n(&r->read, __ATOMIC_ACQUIRE));
     }
@@ -177,7 +172,6 @@ void events_shutdown(Events* ev) {
     arena_destroy(&ev->stage);
     mem_free(a, ev->rings, sizeof(EvRing) * ev->cfg.max_threads, 16);
     mem_free(a, ev->types, sizeof(EventType) * ev->cfg.max_types, 16);
-    mem_free(a, ev->ht_hash, sizeof(u64) * (ev->ht_mask + 1), 8);
     mem_free(a, ev->ht_slot, sizeof(u32) * (ev->ht_mask + 1), 4);
     mem_free(a, ev, sizeof *ev, 16);
 }
@@ -262,7 +256,6 @@ static EventType* ev_register_impl(Events* ev, const char* name, usize len, usiz
     t->name.len = len;
     t->bus = ev;
     t->type_slot = ev->type_count++;
-    ev->ht_hash[slot] = id;
     ev->ht_slot[slot] = t->type_slot + 1;
     return t;
 }
@@ -273,7 +266,7 @@ static EventType* ev_register(Events* ev, const char* name, usize size, b32 use_
     if (len == 0 || len > EVENTS_NAME_MAX) return NULL;
     /* A record must fit an empty ring even after the wrap, or a registered
        type could be permanently unpostable. */
-    if (EV_REC_HDR + size > ev->cfg.ring_cap) return NULL;
+    if (size > (usize)ev->cfg.ring_cap - EV_REC_HDR) return NULL;
     const u64 real_id = use_id ? id : hash_bytes(name, len);
     return ev_register_impl(ev, name, len, size, real_id);
 }
@@ -455,7 +448,7 @@ void event_stats(const Events* ev, EventStats* out) {
     }
     u32 rings = 0;
     for (u32 i = 0; i < ev->cfg.max_threads; ++i) {
-        if (ev->rings[i].claimed != 0) ++rings;
+        if (__atomic_load_n(&ev->rings[i].claimed, __ATOMIC_RELAXED) != 0) ++rings;
     }
     out->posted = __atomic_load_n(&ev->posted, __ATOMIC_RELAXED);
     out->delivered = ev->delivered;

@@ -6,8 +6,7 @@
 
 #include "base/assert.h"
 
-/* The one place in the tree that uses SEH (CLAUDE.md section 5: SEH only in
-   plugin call wrappers, dev mode). plugin/seh.h explains the pragma. */
+/* The one place in the tree that uses SEH. plugin/seh.h explains the pragma. */
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wlanguage-extension-token"

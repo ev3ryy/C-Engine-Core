@@ -6,8 +6,8 @@
 #include "base/hash.h"
 #include "base/mem.h"
 
-/* The service registry (ROADMAP M8 step 3): name + version -> vtable, with a
-   stable double-indirection reference.
+/* The service registry: name + version -> vtable, with a stable
+   double-indirection reference.
 
    Fixed capacity and never moved, so a ServiceRef's slot pointer stays valid
    for the registry's whole life. A reference taken before the provider
@@ -183,6 +183,8 @@ b32 services_ref(Services* s, const char* name, u32 version, ServiceRef* out) {
 b32 services_on_change(Services* s, const char* name, u32 version, ServiceChangeFn fn,
                        void* user, OwnerId owner) {
     ASSERT(s != NULL && name != NULL && fn != NULL);
+    /* Owner zero can never be cleaned up by services_unregister_owner. */
+    if (owner == EVENTS_OWNER_NONE) return 0;
     b32 found = 0;
     ServiceSlot* slot = svc_find(s, name, version, &found);
     if (slot == NULL) return 0;
@@ -211,4 +213,31 @@ u32 services_count(const Services* s) {
         if (s->slots[i].occupied && s->slots[i].vtable != NULL) ++n;
     }
     return n;
+}
+
+b32 services_snapshot_owner(const Services* s, OwnerId owner, ServiceBindingSnapshot* out,
+                            u32 cap, u32* out_count) {
+    ASSERT(out != NULL && out_count != NULL);
+    u32 n = 0;
+    for (u32 i = 0; i < s->cap; ++i) {
+        const ServiceSlot* slot = &s->slots[i];
+        if (!slot->occupied) continue;
+        const b32 provides = slot->owner == owner;
+        const b32 hooks = slot->change_owner == owner;
+        if (!provides && !hooks) continue;
+        if (n >= cap) return 0;
+        mem_zero(&out[n], sizeof out[n]);
+        const usize len = strlen(slot->name);
+        if (len >= PLUGIN_NAME_MAX) return 0;
+        mem_copy(out[n].name, slot->name, len + 1);
+        out[n].version = slot->version;
+        out[n].has_vtable = provides;
+        out[n].vtable = provides ? slot->vtable : NULL;
+        out[n].has_change = hooks;
+        out[n].change = hooks ? slot->change : NULL;
+        out[n].change_user = hooks ? slot->change_user : NULL;
+        ++n;
+    }
+    *out_count = n;
+    return 1;
 }

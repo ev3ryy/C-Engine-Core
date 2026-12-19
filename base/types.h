@@ -22,7 +22,7 @@ typedef ptrdiff_t isize;
 /* Bool as i32, not _Bool, so the ABI is predictable across plugins. */
 typedef i32 b32;
 
-/* ptr + len, never NUL-terminated (CLAUDE.md section 5). */
+/* ptr + len, never NUL-terminated. */
 typedef struct Str {
     const char* ptr;
     usize len;

@@ -5,7 +5,7 @@
 #include "base/mem.h"
 #include "core/slotmap.h"
 
-/* Typed slot maps (ROADMAP M4): SLOTMAP_DEFINE(Name, T) is array-of-structs,
+/* Typed slot maps: SLOTMAP_DEFINE(Name, T) is array-of-structs,
    SLOTMAP_DEFINE_SOA(Name) leaves value storage to the caller's parallel
    arrays. Both wrap the bookkeeping in slotmap.h, which owns handles, the
    dense index set and the deferred queue.
@@ -56,7 +56,7 @@
     MAYBE_UNUSED static inline CONCAT(Slot_, Name) CONCAT(Name, _insert)(Name * m, T v) { \
         CONCAT(Slot_, Name) h = CONCAT(Name, _none)();                               \
         if (m->vals.len + 1 > m->vals.cap &&                                         \
-            array_grow(&m->vals, sizeof(T), m->vals.len + 1) == NULL) {              \
+            array_grow(&m->vals, sizeof(T), _Alignof(T), m->vals.len + 1) == NULL) { \
             return h;                                                                \
         }                                                                            \
         const u32 slot = slotmap_raw_insert(&m->raw);                                \
@@ -124,10 +124,17 @@
         return &((const T*)m->vals.ptr)[i];                                          \
     }
 
-/* for (T* v = Name_at(m, 0); v != Name_at(m, Name_len(m)); ++v): no holes. */
+/* Dense iteration: visits each live value with no holes. */
 #define SLOTMAP_FOREACH(Name, m, var)                                               \
-    for (CONCAT(Name, _Value)* var = CONCAT(Name, _at)((m), 0);                      \
-         var != CONCAT(Name, _at)((m), 0) + CONCAT(Name, _len)(m); ++var)
+    for (CONCAT(Name, _Value)* var =                                                 \
+             CONCAT(Name, _len)(m)                                                   \
+                 ? &SLOTMAP_VALS(Name, CONCAT(Name, _Value), (m))[0]                 \
+                 : NULL,                                                             \
+         *CONCAT(Name, _foreach_end_) =                                             \
+             CONCAT(Name, _len)(m)                                                   \
+                 ? &SLOTMAP_VALS(Name, CONCAT(Name, _Value), (m))[CONCAT(Name, _len)(m)] \
+                 : NULL;                                                             \
+         var != CONCAT(Name, _foreach_end_); ++var)
 
 /* Structure-of-arrays: the map owns handles and the dense set only; the caller
    keeps one array per field, indexed by dense index. Removal reports the hole

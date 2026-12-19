@@ -5,7 +5,7 @@
 #include "base/types.h"
 
 /* xoshiro256** seeded through splitmix64; state is caller-owned, so there is
-   no global mutable state (CLAUDE.md section 5). */
+   no global mutable state. */
 typedef struct Rng {
     u64 s[4];
 } Rng;

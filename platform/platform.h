@@ -5,8 +5,7 @@
 #include "base/types.h"
 #include "platform/thread.h"
 
-/* The only platform header the rest of the engine includes (ROADMAP appendix
-   A). The backends (platform/win32, platform/linux_headless) have no headers
+/* The only platform header the rest of the engine includes. The backends (platform/win32, platform/linux_headless) have no headers
    of their own: everything portable is declared here. */
 
 /* Timeout value for platform_wait that never expires. Named rather than 0 so a
@@ -44,7 +43,7 @@ b32 platform_fs_write_all(Str path, Span data);
 b32 platform_fs_mkdir(Str path);
 i64 platform_fs_mtime_ns(Str path); /* -1 when the path does not exist */
 /* Byte copy without an intermediate allocation: the hot-reload path copies a
-   DLL under a unique name on every reload (M8), and a read/write pair would
+   DLL under a unique name on every reload, and a read/write pair would
    need the caller to know the exact allocation size to free it. */
 b32 platform_fs_copy(Str src, Str dst);
 /* False when the path is missing or still mapped; the reload path treats a
@@ -69,10 +68,10 @@ CpuInfo platform_cpu_info(void);
 usize platform_error_text(u32 code, char* buf, usize cap);
 usize platform_error_last(char* buf, usize cap);
 
-/* ---- window (M7) ----
+/* ---- window ----
 
    The process main thread owns the window and runs the pump; the engine loop
-   runs on its own thread (ARCHITECTURE section 2). A Win32 modal loop during a
+   runs on its own thread. A Win32 modal loop during a
    drag or resize blocks the pump thread, so it must never be the thread that
    simulates. Everything that touches the window is done on the pump thread;
    other threads ask through the reverse command channel below, which never
@@ -90,7 +89,7 @@ typedef struct WindowDesc {
 b32   platform_window_create(const WindowDesc* d);
 /* Process main thread, after the pump returned. Safe to call with no window. */
 void  platform_window_destroy(void);
-void* platform_window_native(void); /* HWND; opaque to the core (M8 render plugin) */
+void* platform_window_native(void); /* HWND; opaque to the core */
 
 /* Pumps messages until the window closes; false on quit. The per-iteration
    form exists for tests and for a host that wants to run the pump itself;
@@ -113,7 +112,7 @@ usize platform_window_get_title(char* buf, usize cap);
 b32   platform_window_is_fullscreen(void);
 void  platform_window_client_size(u32* w, u32* h);
 
-/* ---- input (M7) ----
+/* ---- input ----
 
    One single-producer, single-consumer ring connects the pump thread (raw
    input and XInput) to the engine thread's input phase. The producer is the
@@ -205,5 +204,25 @@ void platform_input_stats(InputStats* out);
 /* Test hook: clears the ring and its counters. No producer or consumer may be
    running. */
 void platform_input_reset_dbg(void);
+
+/* ---- crash handler ----
+
+   Installs the process unhandled-exception filter. On Windows it writes a
+   minidump (dbghelp loaded dynamically, never linked) to dump_dir/crash.dmp
+   and calls the optional dump hook with dump_dir/crash_prof.txt; the host uses
+   that hook for the profiler flight recorder. Everything on the handler
+   path is pre-allocated or stack-only, never a heap allocation or lock. The
+   dump directory is created if missing. The Linux headless backend has no
+   handler: the calls are inert stubs. */
+#define PLATFORM_CRASH_DUMP_FILE "crash.dmp"
+#define PLATFORM_CRASH_TEXT_FILE "crash_prof.txt"
+
+typedef void (*PlatformCrashDumpFn)(Str text_path, void* user);
+
+void platform_crash_install(Str dump_dir);
+void platform_crash_uninstall(void);
+/* Sets the auxiliary text dump hook (for example prof_crash_dump); NULL clears
+   it. May be called before install. */
+void platform_crash_set_dump_hook(PlatformCrashDumpFn fn, void* user);
 
 #endif

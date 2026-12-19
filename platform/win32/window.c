@@ -6,16 +6,16 @@
 #include "base/mem.h"
 #include "platform/platform.h"
 
-/* Window, message pump, Raw Input and XInput (ROADMAP M7).
+/* Window, message pump, Raw Input and XInput.
 
    The process main thread owns the window and pumps it; the engine runs on its
-   own thread (ARCHITECTURE section 2). That split is the whole point: a Win32
+   own thread. That split is the whole point: a Win32
    modal loop during a drag or a resize blocks whatever thread pumps, so the
    pump must never be the thread that simulates. The two talk one way through
    the input ring (platform/input.c, portable) and the other way through the
    reverse command channel below, which never blocks the pump.
 
-   Window state lives in one static struct. CLAUDE.md section 5 bans mutable
+   Window state lives in one static struct. the coding contract bans mutable
    globals in the *core*; the platform backends already hold process state
    (g_time, g_topo, g_platform_up), and there is exactly one window by design.
 
@@ -23,7 +23,7 @@
    platform/win32/engine.manifest); WM_DPICHANGED resizes to the system's
    suggested rect. Fullscreen is borderless over the monitor, the transition
    that cannot fail or lose the window, and it is what the tests exercise;
-   exclusive mode buys nothing without a renderer (M8).
+   exclusive mode buys nothing without a renderer.
 
    Events are single-sourced: Raw Input is registered with RIDEV_NOLEGACY, so
    the pump sees no WM_KEYDOWN/WM_MOUSEMOVE at all and every key, button and
@@ -77,8 +77,7 @@ static WinCmd g_cmds[WIN_CMD_CAP];
 static u64 g_cmd_dropped; /* atomic */
 static ATOM g_class_atom;
 
-/* XInput is loaded on demand and never linked (CLAUDE.md section 2: the core
-   imports only kernel32/user32 and the synchronization api-set). xinput1_4.dll
+/* XInput is loaded on demand and never linked. xinput1_4.dll
    ships with Windows 8+; a missing DLL leaves gamepad input off, not the
    process dead. */
 typedef DWORD(WINAPI* XiGetStateFn)(DWORD, XINPUT_STATE*);
@@ -112,9 +111,9 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
    both sides. Zeroing only the reserve counter would leave a producer in a lap
    the pump's read counter never matches, wedging the ring until it wrapped. */
 static void win_cmd_reset(void) {
-    mem_zero(&g_cmd_reserve, 0);
-    mem_zero(&g_cmd_read, 0);
-    mem_zero(&g_cmd_dropped, 0);
+    mem_zero(&g_cmd_reserve, sizeof g_cmd_reserve);
+    mem_zero(&g_cmd_read, sizeof g_cmd_read);
+    mem_zero(&g_cmd_dropped, sizeof g_cmd_dropped);
     mem_zero(g_cmds, sizeof g_cmds);
 }
 
@@ -327,6 +326,14 @@ static void win_poll_xinput(void) {
         XINPUT_STATE st;
         mem_zero(&st, sizeof st);
         if (g_xi.get_state(i, &st) != ERROR_SUCCESS) {
+            if (g_pads[i].connected) {
+                /* Release held buttons and zero the axes so a disconnect does
+                   not leave stuck input in the consumer. */
+                XINPUT_GAMEPAD zero;
+                mem_zero(&zero, sizeof zero);
+                win_pad_diff(i, &zero, &g_pads[i].prev.Gamepad, 0);
+                g_pads[i].prev.Gamepad = zero;
+            }
             g_pads[i].connected = 0;
             continue;
         }
@@ -354,6 +361,18 @@ static void win_title_apply(const char* utf8, u32 len) {
     __atomic_fetch_add(&g_win.title_seq, 1, __ATOMIC_RELEASE);
 }
 
+static void win_cursor_reclip(void) {
+    if (!g_win.cursor_locked || g_win.hwnd == NULL) return;
+    RECT r;
+    if (!GetClientRect(g_win.hwnd, &r)) return;
+    POINT tl = { r.left, r.top };
+    POINT br = { r.right, r.bottom };
+    ClientToScreen(g_win.hwnd, &tl);
+    ClientToScreen(g_win.hwnd, &br);
+    const RECT clip = { tl.x, tl.y, br.x, br.y };
+    ClipCursor(&clip);
+}
+
 static void win_cursor_apply(b32 visible, b32 locked) {
     if (visible != g_win.cursor_visible) {
         if (visible) {
@@ -366,23 +385,9 @@ static void win_cursor_apply(b32 visible, b32 locked) {
         g_win.cursor_visible = visible;
     }
     if (locked != g_win.cursor_locked) {
-        if (locked) {
-            RECT r;
-            GetClientRect(g_win.hwnd, &r);
-            POINT tl;
-            POINT br;
-            tl.x = r.left;
-            tl.y = r.top;
-            br.x = r.right;
-            br.y = r.bottom;
-            ClientToScreen(g_win.hwnd, &tl);
-            ClientToScreen(g_win.hwnd, &br);
-            const RECT clip = { tl.x, tl.y, br.x, br.y };
-            ClipCursor(&clip);
-        } else {
-            ClipCursor(NULL);
-        }
         g_win.cursor_locked = locked;
+        if (locked) win_cursor_reclip();
+        else ClipCursor(NULL);
     }
 }
 
@@ -415,6 +420,7 @@ static void win_fullscreen_apply(b32 on) {
     /* Release/acquire pair with platform_window_is_fullscreen's load: the
        readback is the only window state a non-pump thread is offered. */
     __atomic_store_n(&g_win.fullscreen, on, __ATOMIC_RELEASE);
+    win_cursor_reclip();
 }
 
 static void win_cmd_apply(void) {
@@ -455,6 +461,10 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         return 0;
     case WM_SIZE:
         win_refresh_client_size();
+        win_cursor_reclip();
+        return 0;
+    case WM_MOVE:
+        win_cursor_reclip();
         return 0;
     case WM_DPICHANGED: {
         /* The system hands a suggested rect in physical pixels for the new DPI;
@@ -565,12 +575,14 @@ b32 platform_window_create(const WindowDesc* d) {
         return 0;
     }
 
+    /* Reset the command ring before publishing alive, so a producer that
+       observes the new window cannot race the reset of the old ring. */
+    win_cmd_reset();
     /* Published only after every step above succeeded and every field it
        describes is set, so the pump, the readbacks and the title copy see a
        fully written window. */
     __atomic_store_n(&g_win.alive, 1, __ATOMIC_RELEASE);
 
-    win_cmd_reset();
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
     return 1;
@@ -578,7 +590,10 @@ b32 platform_window_create(const WindowDesc* d) {
 
 void platform_window_destroy(void) {
     if (__atomic_load_n(&g_win.alive, __ATOMIC_ACQUIRE) == 0 && __atomic_load_n(&g_win.hwnd, __ATOMIC_ACQUIRE) == NULL) return;
-    if (g_win.cursor_locked) win_cursor_apply(0, 0);
+    /* Release only the clip; restoring visibility restores the cursor count
+       so the next window does not inherit a hidden cursor. */
+    if (g_win.cursor_locked) win_cursor_apply(g_win.cursor_visible, 0);
+    if (!g_win.cursor_visible) win_cursor_apply(1, 0);
     if (g_win.fullscreen) win_fullscreen_apply(0);
     if (IsWindow(g_win.hwnd)) DestroyWindow(g_win.hwnd);
     __atomic_store_n(&g_win.hwnd, NULL, __ATOMIC_RELEASE);

@@ -136,16 +136,20 @@ void heap_destroy(Heap* h) {
 void* heap_alloc(Heap* h, usize size, usize align) {
     ASSERT(size != 0);
     ASSERT(mem_is_pow2(align));
+    if (size > (usize)-1 - sizeof(HeapBlock) - (HEAP_ALIGN - 1)) return NULL;
 
     /* A split must leave a whole block behind; the header rides with the
        payload so the pointer arithmetic in heap_free is always p - header. */
     usize want = mem_align_up(size + sizeof(HeapBlock), HEAP_ALIGN);
     if (align > HEAP_ALIGN || want > h->region_size / 4) {
-        /* The payload must land on an `align` boundary, so the header is parked
-           just before it, inside a reservation that already has the slack. */
-        const usize pad = align > sizeof(HeapBlock) ? align : sizeof(HeapBlock);
+        /* The payload must land on at least `align` and HEAP_ALIGN, so the
+           header is parked just before it inside the backing block. The same
+           alignment is used for alloc and free (pad records it). */
+        const usize a = align > sizeof(HeapBlock) ? align : sizeof(HeapBlock);
+        const usize pad = a;
+        if (want > (usize)-1 - pad) return NULL;
         const usize total = want + pad;
-        u8* raw = (u8*)mem_alloc(h->backing, total, align);
+        u8* raw = (u8*)mem_alloc(h->backing, total, a);
         if (raw == NULL) return NULL;
         HeapBlock* b = (HeapBlock*)(raw + pad - sizeof(HeapBlock));
         b->prev_size = pad; /* the big block's only physical neighbour is its own pad */
@@ -204,12 +208,12 @@ void heap_free(Heap* h, void* p, usize size) {
         const usize total = heap_size(b);
         h->big_bytes -= total;
         --h->big_live;
-        mem_free(h->backing, (u8*)b - (pad - sizeof(HeapBlock)), total, HEAP_ALIGN);
+        mem_free(h->backing, (u8*)b - (pad - sizeof(HeapBlock)), total, pad);
         return;
     }
 
+    VERIFY(!heap_is_free(b)); /* the raw size still carries the FREE bit on double free */
     const usize freed = heap_size(b);
-    VERIFY((freed & HEAP_FREE_BIT) == 0);
     h->live_bytes -= freed;
     --h->live;
     /* The payload's last bytes belong to the next block's header (prev_size),

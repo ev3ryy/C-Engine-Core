@@ -2,7 +2,7 @@
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"
           xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
   <!-- Embedded into every exe by build.c (/MANIFEST:EMBED). Per-monitor DPI v2
-       is what the window layer's WM_DPICHANGED handling assumes (ROADMAP M7);
+       is what the window layer's WM_DPICHANGED handling assumes;
        UTF-8 is the process ANSI code page so no Win32 boundary call needs a
        locale conversion; long paths cover the >260-char fs tests. -->
   <asmv3:application>

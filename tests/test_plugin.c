@@ -7,6 +7,9 @@
 #include "base/mem.h"
 #include "base/str.h"
 #include "core/events.h"
+#include "core/profiler.h"
+#include "host/engine.h"
+#include "host/loop.h"
 #include "jobs/jobs.h"
 #include "platform/platform.h"
 #include "tests/test.h"
@@ -18,13 +21,13 @@
    a fresh copy by design, invariant 3) looks like a duplicate definition of
    the plugin's `static` strings. Nothing is really aliased: the first image is
    gone. Every other ASan check (use-after-free, overflow, leaks) still runs.
-   Agreed with the user; see the M8 note in ROADMAP.md. */
+   Agreed with the user; see the the platform notes. */
 const char* __asan_default_options(void);
 __attribute__((used)) const char* __asan_default_options(void) {
     return "detect_odr_violation=0";
 }
 
-/* M8 test matrix (ARCHITECTURE section 3, ROADMAP M8): the service registry,
+/* Test matrix: the service registry,
    ABI validation, dependency ordering, owner-bound cleanup, the five hot-reload
    invariants, SEH fault isolation and static mode.
 
@@ -34,8 +37,14 @@ __attribute__((used)) const char* __asan_default_options(void) {
    DLL skips with a printed note rather than failing, so the suite still runs
    on a machine where only the core was built. */
 
-#define DEMO_DLL_PATH "build/" BUILD_CONFIG "/plugins/demo.dll"
-#define DEMO_V1_DLL_PATH "build/" BUILD_CONFIG "/plugins/demo_v1.dll"
+#if defined(_WIN32)
+#define TEST_PLUGIN_EXT ".dll"
+#else
+#define TEST_PLUGIN_EXT ".so"
+#endif
+#define DEMO_DLL_PATH "build/" BUILD_CONFIG "/plugins/demo" TEST_PLUGIN_EXT
+#define DEMO_V1_DLL_PATH "build/" BUILD_CONFIG "/plugins/demo_v1" TEST_PLUGIN_EXT
+#define DEMO_BADRELOAD_DLL_PATH "build/" BUILD_CONFIG "/plugins/demo_badreload" TEST_PLUGIN_EXT
 
 /* ---- a static plugin built in the test TU ----
    Static mode is exactly this: a PluginDesc linked into the exe. The tests use
@@ -504,10 +513,7 @@ static void demo_touch(void) {
 }
 
 TEST(plugin_loads_demo_dll) {
-    if (!demo_available()) {
-        printf("      (skipped: %s not built)\n", DEMO_DLL_PATH);
-        return;
-    }
+    TEST_ASSERT_MSG(demo_available(), "demo plugin was not built next to the test binary");
     Fix f;
     fix_open(&f);
     Plugin* p = plugin_load(f.reg, str_from_cstr(DEMO_DLL_PATH));
@@ -526,10 +532,7 @@ TEST(plugin_loads_demo_dll) {
 /* The demo's v2 desc loaded from disk, then a reload: the new module is live,
    the old one is unloaded, and the plugin's state carried over. */
 TEST(plugin_reload_swaps_the_module) {
-    if (!demo_available()) {
-        printf("      (skipped: %s not built)\n", DEMO_DLL_PATH);
-        return;
-    }
+    TEST_ASSERT_MSG(demo_available(), "demo plugin was not built next to the test binary");
     Fix f;
     fix_open(&f);
     Plugin* p = plugin_load(f.reg, str_from_cstr(DEMO_DLL_PATH));
@@ -549,10 +552,7 @@ TEST(plugin_reload_swaps_the_module) {
 /* The polled path: plugin_reload_check sees the new mtime and reloads, and a
    second call inside the poll interval does nothing. */
 TEST(plugin_reload_check_polls_mtime) {
-    if (!demo_available()) {
-        printf("      (skipped: %s not built)\n", DEMO_DLL_PATH);
-        return;
-    }
+    TEST_ASSERT_MSG(demo_available(), "demo plugin was not built next to the test binary");
     Fix f;
     fix_open(&f);
     Plugin* p = plugin_load(f.reg, str_from_cstr(DEMO_DLL_PATH));
@@ -578,17 +578,15 @@ TEST(plugin_reload_check_polls_mtime) {
    stats are the check, and the vm allocator's alloc/free balance in fix_close
    catches a leaked state buffer or copy path. */
 TEST(plugin_reload_cycles_do_not_leak) {
-    if (!demo_available()) {
-        printf("      (skipped: %s not built)\n", DEMO_DLL_PATH);
-        return;
-    }
+    TEST_ASSERT_MSG(demo_available(), "demo plugin was not built next to the test binary");
     Fix f;
     fix_open(&f);
     Plugin* p = plugin_load(f.reg, str_from_cstr(DEMO_DLL_PATH));
     if (p == NULL) printf("      load: %s\n", f.last_log);
     TEST_ASSERT(p != NULL);
-    if (!plugin_start_all(f.reg)) printf("      start failed: %s\n", f.last_log);
-    TEST_ASSERT(plugin_start_all(f.reg));
+    const b32 started = plugin_start_all(f.reg);
+    if (!started) printf("      start failed: %s\n", f.last_log);
+    TEST_ASSERT(started);
 
     for (u32 i = 0; i < 20; ++i) {
         demo_touch();
@@ -601,7 +599,7 @@ TEST(plugin_reload_cycles_do_not_leak) {
     fix_close(&f);
 }
 
-/* ROADMAP M8 step 7: a real v1 -> v2 state migration. The v1 DLL is built from
+/* a real v1 -> v2 state migration. The v1 DLL is built from
    the same source (-DDEMO_VERSION=1) with an 8-byte state; reloading it against
    a v2 file runs migrate, which reads the old u64 and marks the new state
    migrated. The version change also exercises the new-size state allocation:
@@ -609,13 +607,11 @@ TEST(plugin_reload_cycles_do_not_leak) {
 
    The plugin gets its OWN original file (demo_mig.dll) so nothing this test
    writes touches the shared demo.dll the other reload tests load. */
-#define DEMO_MIG_PATH "build/" BUILD_CONFIG "/plugins/demo_mig.dll"
+#define DEMO_MIG_PATH "build/" BUILD_CONFIG "/plugins/demo_mig" TEST_PLUGIN_EXT
 
 TEST(plugin_reload_migrates_v1_to_v2) {
-    if (platform_fs_mtime_ns(str_from_cstr(DEMO_V1_DLL_PATH)) < 0) {
-        printf("      (skipped: %s not built)\n", DEMO_V1_DLL_PATH);
-        return;
-    }
+    TEST_ASSERT_MSG(platform_fs_mtime_ns(str_from_cstr(DEMO_V1_DLL_PATH)) >= 0,
+                    "demo_v1 plugin was not built next to the test binary");
     Fix f;
     fix_open(&f);
 
@@ -647,6 +643,51 @@ TEST(plugin_reload_migrates_v1_to_v2) {
 
     plugin_unload(f.reg, p);
     platform_fs_delete(str_from_cstr(DEMO_MIG_PATH));
+    fix_close(&f);
+}
+
+/* Failed reload transaction: the new on_reload mutates the old_state it was
+   handed, registers bindings, then returns false. Rollback must keep the live
+   state, the old module, the old fault flag and the old service bindings, and
+   remove every binding of the failed module before unloading it. */
+#define DEMO_RB_PATH "build/" BUILD_CONFIG "/plugins/demo_rb" TEST_PLUGIN_EXT
+
+TEST(plugin_reload_failure_rolls_back_state_and_bindings) {
+    TEST_ASSERT_MSG(demo_available(), "demo plugin was not built next to the test binary");
+    TEST_ASSERT_MSG(platform_fs_mtime_ns(str_from_cstr(DEMO_BADRELOAD_DLL_PATH)) >= 0,
+                    "demo_badreload plugin was not built next to the test binary");
+    Fix f;
+    fix_open(&f);
+
+    (void)platform_fs_delete(str_from_cstr(DEMO_RB_PATH));
+    TEST_ASSERT(platform_fs_copy(str_from_cstr(DEMO_DLL_PATH), str_from_cstr(DEMO_RB_PATH)));
+    Plugin* p = plugin_load(f.reg, str_from_cstr(DEMO_RB_PATH));
+    TEST_ASSERT(p != NULL);
+    TEST_ASSERT(plugin_start_all(f.reg));
+
+    void* state_before = plugin_state(p);
+    u64* ticks = (u64*)state_before;
+    TEST_ASSERT(ticks != NULL);
+    *ticks = 42;
+    Services* svc = plugin_registry_services(f.reg);
+    void* vtable_before = services_lookup(svc, "demo.counter", 1);
+    TEST_ASSERT(vtable_before != NULL);
+
+    TEST_ASSERT(platform_fs_copy(str_from_cstr(DEMO_BADRELOAD_DLL_PATH),
+                                 str_from_cstr(DEMO_RB_PATH)));
+    TEST_ASSERT(!plugin_reload(f.reg, p, &f.ctx));
+
+    TEST_ASSERT(plugin_state(p) == state_before);
+    TEST_ASSERT_EQ(*(u64*)plugin_state(p), 42, "%llu");
+    TEST_ASSERT(services_lookup(svc, "demo.counter", 1) == vtable_before);
+    TEST_ASSERT(!plugin_faulted(p));
+    PluginStats st;
+    plugin_stats(f.reg, &st);
+    TEST_ASSERT_EQ(st.modules_live, 1, "%llu");
+    TEST_ASSERT_EQ(st.reloads, 0, "%llu");
+
+    plugin_unload(f.reg, p);
+    platform_fs_delete(str_from_cstr(DEMO_RB_PATH));
     fix_close(&f);
 }
 
@@ -683,6 +724,91 @@ TEST(plugin_static_mode_has_no_module) {
     TEST_ASSERT_EQ(st.modules_live, 0, "%llu"); /* nothing loaded from disk */
     TEST_ASSERT_EQ(st.started, 1, "%llu");
     fix_close(&f);
+}
+
+/* the real demo desc linked statically (tests/test_demo_static.c), running
+   through init/update/shutdown with no module loaded and reload refused. */
+TEST(demo_static_mode_runs_without_reload) {
+    Fix f;
+    fix_open(&f);
+    extern PluginDesc* plugin_get_desc(void);
+    PluginDesc* desc = plugin_get_desc();
+    TEST_ASSERT(desc != NULL);
+    Plugin* pl = plugin_add_static(f.reg, desc);
+    TEST_ASSERT(pl != NULL);
+    TEST_ASSERT_EQ(strcmp(plugin_name(pl), "demo"), 0, "%llu");
+    TEST_ASSERT(plugin_start_all(f.reg));
+    plugin_update_all(f.reg, &f.ctx, 0.016f);
+
+    PluginStats st;
+    plugin_stats(f.reg, &st);
+    TEST_ASSERT_EQ(st.modules_live, 0, "%llu");
+    TEST_ASSERT_EQ(st.started, 1, "%llu");
+    TEST_ASSERT(!plugin_reload(f.reg, pl, &f.ctx));
+    fix_close(&f);
+}
+
+/* a full engine lifecycle with one tagged allocator per subsystem; every
+   allocator comes back clean and committed at zero (the leak report test). */
+static void engine_test_frame(Engine* e, LoopFrameInfo* info, void* user) {
+    (void)e;
+    (void)user;
+    if (info->frame_index >= 3) info->quit = 1;
+}
+
+TEST(engine_full_run_leaks_nothing) {
+    enum { SUBSYSTEMS = 5 };
+    static const char* const names[SUBSYSTEMS] = {
+        "host", "events", "jobs", "profiler", "plugins",
+    };
+    AllocVmStats st[SUBSYSTEMS];
+    Allocator a[SUBSYSTEMS];
+    for (u32 i = 0; i < SUBSYSTEMS; ++i) {
+        a[i] = alloc_vm_create(&st[i]);
+        alloc_vm_tag(&a[i], names[i]);
+    }
+
+    Engine eng;
+    EngineConfig cfg;
+    mem_zero(&cfg, sizeof cfg);
+    cfg.alloc = &a[0];
+    cfg.events_alloc = &a[1];
+    cfg.jobs_alloc = &a[2];
+    cfg.profiler_alloc = &a[3];
+    cfg.plugin_alloc = &a[4];
+    cfg.with_jobs = 1;
+    cfg.with_prof = 1;
+    TEST_ASSERT(engine_init(&eng, &cfg));
+
+    ThreadCtx ctx;
+    TEST_ASSERT(thread_ctx_init(&ctx, 0, 64 * 1024, 64 * 1024));
+    TEST_ASSERT(events_attach_main(eng.events, &ctx));
+    TEST_ASSERT(prof_attach(eng.profiler, &ctx));
+
+    extern PluginDesc* plugin_get_desc(void);
+    TEST_ASSERT(plugin_add_static(eng.plugins, plugin_get_desc()) != NULL);
+    TEST_ASSERT(plugin_start_all(eng.plugins));
+
+    LoopConfig lc = loop_config_default();
+    lc.fixed_step_ns = 100000; /* 0.1 ms: keep the start/stop test short */
+    LoopCallbacks cb;
+    mem_zero(&cb, sizeof cb);
+    cb.frame = engine_test_frame;
+    cb.events = eng.events;
+    cb.plugins = eng.plugins;
+    cb.plugins_ctx = &ctx;
+    host_loop_run(&eng, &lc, &cb);
+
+    events_detach(eng.events, &ctx);
+    prof_detach(eng.profiler, &ctx);
+    thread_ctx_destroy(&ctx);
+    engine_shutdown(&eng);
+
+    for (u32 i = 0; i < SUBSYSTEMS; ++i) {
+        TEST_ASSERT_EQ(st[i].allocs, st[i].frees, "%llu");
+        TEST_ASSERT_EQ(st[i].committed, 0, "%llu");
+        if (st[i].allocs > 0) TEST_ASSERT(st[i].peak_committed > 0);
+    }
 }
 
 /* ---- owner-bound jobs (invariant 2) ---- */
@@ -836,6 +962,11 @@ void tests_register(TestList* l) {
     TEST_ADD(l, plugin_reload_cycles_do_not_leak);
     TEST_ADD(l, plugin_reload_refuses_static);
     TEST_ADD(l, plugin_static_mode_has_no_module);
+    TEST_ADD(l, demo_static_mode_runs_without_reload);
+    TEST_ADD(l, engine_full_run_leaks_nothing);
     TEST_ADD(l, plugin_jobs_run_and_are_drained_before_reload);
     TEST_ADD(l, services_on_change_fires_on_swap);
+    /* Keep last: it unloads an extra module copy, and Windows ASan keeps
+       stale global metadata for unloaded DLL images. */
+    TEST_ADD(l, plugin_reload_failure_rolls_back_state_and_bindings);
 }

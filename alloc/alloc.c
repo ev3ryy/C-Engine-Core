@@ -56,6 +56,7 @@ static void* alloc_vm_fn(void* ctx, void* ptr, usize old_size, usize new_size, u
 
     VmRegion region;
     const usize payload = vm_hdr_payload(align);
+    if (new_size > (usize)-1 - payload) return NULL;
     if (!vm_reserve(&region, payload + new_size)) return NULL;
     if (!vm_commit(&region, 0, payload + new_size)) {
         vm_release(&region);
@@ -70,6 +71,7 @@ static void* alloc_vm_fn(void* ctx, void* ptr, usize old_size, usize new_size, u
     h->align = align;
     st->reserved += region.reserve;
     st->committed += region.reserve;
+    if (st->committed > st->peak_committed) st->peak_committed = st->committed;
     ++st->allocs;
     return (u8*)region.base + payload;
 }

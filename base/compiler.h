@@ -2,7 +2,7 @@
 #define BASE_COMPILER_H
 
 /* Every compiler- and architecture-specific construct lives here so the rest
-   of the code can stay plain C11 (CLAUDE.md section 2). */
+   of the code can stay plain C11. */
 
 #include <stdint.h>
 
@@ -63,7 +63,7 @@ static inline uint64_t mul_div_u64(uint64_t a, uint64_t b, uint64_t d) {
 }
 
 /* Architecture intrinsics. CPUID and RDTSC are compiler/MS-specific, so they
-   live here and nowhere else (CLAUDE.md section 2). */
+   live here and nowhere else. */
 #if defined(ARCH_X86_64) && defined(_WIN32)
 #include <intrin.h>
 static inline void cpu_cpuid(uint32_t leaf, uint32_t sub, uint32_t regs[4]) {

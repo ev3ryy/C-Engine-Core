@@ -117,14 +117,14 @@ TEST(assert_macros_pass_on_true) {
 }
 
 /* Crash tests: registered as crash-only, run in a child process by their
-   wrappers below (ROADMAP 1.3). */
+   wrappers below. */
 
 TEST(assert_fires_on_false_body) { ASSERT(0); }
 TEST(verify_fires_on_false_body) { VERIFY(0); }
 TEST(panic_fires_body) { PANIC("expected panic"); }
 
 TEST(assert_fires_on_false) {
-    /* ASSERT is dev-only (CLAUDE.md section 5): it must fire when enabled and
+    /* ASSERT is dev-only: it must fire when enabled and
        must vanish when NDEBUG is defined. VERIFY and PANIC fire in both. */
 #if ASSERT_ENABLED
     TEST_ASSERT(test_child_expect_abort("assert_fires_on_false_body"));
@@ -481,6 +481,125 @@ TEST(rng_u32_matches_u64_high_half) {
     }
 }
 
+/* ---- OOM and alignment contracts ---- */
+
+TEST(array_oom_preserves_state) {
+    TestAllocStats st;
+    Allocator a;
+    test_alloc_init(&a, &st);
+
+    ArrInt arr;
+    ArrInt_init(&arr, &a);
+    for (int i = 0; i < 8; ++i) TEST_ASSERT(ArrInt_push(&arr, i));
+    TEST_ASSERT_EQ(arr.len, 8, "%llu");
+    int* old_ptr = arr.ptr;
+    const usize old_cap = arr.cap;
+    const usize live = st.live_count;
+
+    /* The next allocation (grow for reserve) must fail and leave everything intact. */
+    st.fail_at = st.calls;
+    TEST_ASSERT(!ArrInt_reserve(&arr, 100));
+    TEST_ASSERT(arr.ptr == old_ptr);
+    TEST_ASSERT_EQ(arr.cap, old_cap, "%llu");
+    TEST_ASSERT_EQ(arr.len, 8, "%llu");
+    for (int i = 0; i < 8; ++i) TEST_ASSERT_EQ(arr.ptr[i], i, "%llu");
+    TEST_ASSERT_EQ(st.live_count, live, "%llu");
+
+    st.fail_at = -1;
+    TEST_ASSERT(ArrInt_push(&arr, 42));
+    TEST_ASSERT_EQ(arr.len, 9, "%llu");
+    TEST_ASSERT_EQ(arr.ptr[8], 42, "%llu");
+    ArrInt_free(&arr);
+    TEST_ASSERT_EQ(st.live_count, 0, "%llu");
+
+    /* First push on an empty array failing must also leave it empty. */
+    ArrInt b;
+    ArrInt_init(&b, &a);
+    st.fail_at = st.calls;
+    TEST_ASSERT(!ArrInt_push(&b, 1));
+    TEST_ASSERT(b.ptr == NULL);
+    TEST_ASSERT_EQ(b.len, 0, "%llu");
+    st.fail_at = -1;
+    ArrInt_free(&b);
+    TEST_ASSERT_EQ(st.live_count, 0, "%llu");
+}
+
+typedef struct Over64 { _Alignas(64) u8 b; } Over64;
+ARRAY_DEFINE(Over, Over64)
+HASHMAP_DEFINE(OverMap, u64, Over64, ((HashMapKeyOps){ hashmap_hash_u64, hashmap_eq_u64 }))
+
+TEST(containers_honor_over_alignment) {
+    TestAllocStats st;
+    Allocator a;
+    test_alloc_init(&a, &st);
+
+    ArrOver arr;
+    ArrOver_init(&arr, &a);
+    for (int i = 0; i < 40; ++i) {
+        Over64 v;
+        v.b = (u8)i;
+        TEST_ASSERT(ArrOver_push(&arr, v));
+    }
+    TEST_ASSERT(arr.ptr != NULL);
+    TEST_ASSERT_MSG(((usize)arr.ptr % 64) == 0, "array payload is under-aligned");
+    TEST_ASSERT_EQ(arr.ptr[39].b, 39, "%llu");
+    ArrOver_free(&arr);
+    TEST_ASSERT_EQ(st.live_count, 0, "%llu");
+
+    HmOverMap m;
+    TEST_ASSERT(HmOverMap_init(&m, &a, 0));
+    for (u64 i = 0; i < 64; ++i) {
+        Over64 v;
+        v.b = (u8)i;
+        TEST_ASSERT(HmOverMap_put(&m, i, v));
+    }
+    for (u64 i = 0; i < 64; ++i) {
+        Over64* v = HmOverMap_get(&m, i);
+        TEST_ASSERT(v != NULL);
+        TEST_ASSERT_MSG(((usize)v % 64) == 0, "hashmap value is under-aligned");
+        TEST_ASSERT_EQ(v->b, (u8)i, "%llu");
+    }
+    HmOverMap_destroy(&m);
+    TEST_ASSERT_EQ(st.live_count, 0, "%llu");
+}
+
+TEST(hashmap_oom_preserves_state) {
+    TestAllocStats st;
+    Allocator a;
+    test_alloc_init(&a, &st);
+
+    /* Each of init's three allocations failing must leave nothing live. */
+    for (int k = 0; k < 3; ++k) {
+        st.fail_at = st.calls + k;
+        HmU64 m;
+        TEST_ASSERT(!HmU64_init(&m, &a, 0));
+        HmU64_destroy(&m);
+        st.fail_at = -1;
+        TEST_ASSERT_EQ(st.live_count, 0, "%llu");
+        TEST_ASSERT_EQ(st.live_bytes, 0, "%llu");
+    }
+
+    HmU64 m;
+    TEST_ASSERT(HmU64_init(&m, &a, 0));
+    for (u64 i = 0; i < 3; ++i) TEST_ASSERT(HmU64_put(&m, i, i * 10));
+    const usize live = st.live_count;
+    /* The 4th put triggers a rehash; failing it must keep the old map. */
+    st.fail_at = st.calls;
+    TEST_ASSERT(!HmU64_put(&m, 3, 30));
+    TEST_ASSERT_EQ(HmU64_len(&m), 3, "%llu");
+    TEST_ASSERT_EQ(st.live_count, live, "%llu");
+    for (u64 i = 0; i < 3; ++i) {
+        const u64* v = HmU64_get(&m, i);
+        TEST_ASSERT(v != NULL);
+        TEST_ASSERT_EQ(*v, i * 10, "%llu");
+    }
+    TEST_ASSERT(HmU64_get(&m, 3) == NULL);
+    st.fail_at = -1;
+    TEST_ASSERT(HmU64_put(&m, 3, 30));
+    HmU64_destroy(&m);
+    TEST_ASSERT_EQ(st.live_count, 0, "%llu");
+}
+
 void tests_register(TestList* l) {
     TEST_ADD(l, types_sizes);
     TEST_ADD(l, compiler_macros);
@@ -514,4 +633,7 @@ void tests_register(TestList* l) {
     TEST_ADD(l, rng_below_uniform_smoke);
     TEST_ADD(l, rng_f64_in_unit_interval);
     TEST_ADD(l, rng_u32_matches_u64_high_half);
+    TEST_ADD(l, array_oom_preserves_state);
+    TEST_ADD(l, containers_honor_over_alignment);
+    TEST_ADD(l, hashmap_oom_preserves_state);
 }

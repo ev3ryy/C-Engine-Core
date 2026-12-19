@@ -8,7 +8,7 @@
 #include "tests/test.h"
 #include "tests/test_alloc.h"
 
-/* M6 test matrix (ARCHITECTURE section 3, ROADMAP M6): delivery order inside
+/* Test matrix: delivery order inside
    one thread and across threads, owner unsubscribe, the id collision refusal,
    payload lifetime through the flush, drops on a full ring and their accounting,
    reentrancy (a handler that posts or unsubscribes), and the debug assertion

@@ -6,12 +6,10 @@
 #include "base/types.h"
 #include "platform/thread.h"
 
-/* Job system (ARCHITECTURE section 2, ROADMAP M5).
+/* Job system.
 
    The pool is an explicit object, not a process singleton: every call takes
-   the Jobs* it works on. CLAUDE.md section 5 forbids global mutable state, and
-   the slot map settled the same tension the same way (the queue lives in the
-   map). The ROADMAP's sketch omitted the parameter; user-approved at M5.
+   the Jobs* it works on (no global mutable state).
 
    A job is one cache line: fn, an inline payload copy and the counter it
    decrements. The payload is copied into the job (up to JOBS_PAYLOAD_MAX
@@ -23,11 +21,9 @@
    thread that took it, with that thread's ThreadCtx, and nesting is tracked in
    ThreadCtx.job_depth so debug builds can assert the rule (job_debug.h).
 
-   Two pools: frame work (frame cores, the P-cores on a hybrid part) and a
-   small IO pool (E-cores when the topology reports any). They share the code
+   Two pools: frame work (frame cores) and a small IO pool. They share the code
    and the counter table but have separate deques, injectors and workers, so a
-   long IO job cannot starve the frame (ROADMAP M5 risks: no priority
-   inversion). */
+   long IO job cannot starve the frame. */
 
 typedef struct Jobs Jobs;
 typedef struct JobPool JobPool;
@@ -43,7 +39,7 @@ typedef void (*ParallelFn)(ThreadCtx* ctx, void* arg, usize begin, usize end);
 #define JOBS_PAYLOAD_MAX 32 /* bytes copied into the job */
 #define JOBS_MAX_WORKERS 32 /* workers per pool */
 #define JOBS_MAX_TOTAL_WORKERS 64
-#define JOBS_MAX_COUNTERS 4096 /* per pool; one cache line each */
+#define JOBS_MAX_COUNTERS 4096 /* per pool */
 #define JOBS_DEPS_MAX 8        /* continuations one counter can hold */
 
 enum {
@@ -102,18 +98,16 @@ b32 job_submit(Jobs* js, JobFn fn, const void* payload, usize size, u32 prio);
 b32 job_submit_counted(Jobs* js, JobCounter* c, JobFn fn, const void* payload, usize size,
                        u32 prio);
 
+/* A counted submission that was refused (queue full) still owes the counter a
+   decrement, or the waiter hangs. This runs fn inline on a copy of `size`
+   bytes and decrements c, so the lost path is the same code with a shorter
+   queue: use it in the `if (!job_submit_counted(...))` branch. */
+void job_fallback_counted(ThreadCtx* ctx, JobCounter* c, JobFn fn, const void* payload,
+                          usize size);
+
 /* The IO pool (background work: file loads, decompression). Same return rule. */
 b32 job_submit_io(Jobs* js, JobFn fn, const void* payload, usize size);
 b32 job_submit_io_counted(Jobs* js, JobCounter* c, JobFn fn, const void* payload, usize size);
-
-/* A counted submission that was refused (queue full) still owes the counter a
-   decrement, or the waiter hangs. This runs fn inline and decrements c, so the
-   lost path is the same code with a shorter queue: use it in the `if
-   (!job_submit_counted(...))` branch. */
-void job_fallback_counted(ThreadCtx* ctx, JobCounter* c, JobFn fn, const void* payload);
-
-/* The IO pool (background work: file loads, decompression). Same return rule. */
-b32 job_submit_io(Jobs* js, JobFn fn, const void* payload, usize size);
 
 /* Runs the job on the calling thread now. No copy: payload must stay valid for
    the duration of the call (it does by definition). */
@@ -123,9 +117,8 @@ void job_run_inline(ThreadCtx* ctx, JobFn fn, void* payload);
    continuations registered with job_submit_after (in registration order).
    Register continuations before submitting the jobs that decrement; a
    continuation registered after the count reached zero is refused. A changed
-   generation (the counter was freed and reused) makes a late decrement a
-   no-op in debug and a corrupt one in release, exactly like a dangling
-   handle elsewhere in the core: the contract is to wait before freeing. */
+   generation (the counter was freed and reused) detects a late decrement in
+   debug; the contract is to wait before freeing. */
 JobCounter* job_counter_create(Jobs* js, u32 expected);
 
 /* Registers one continuation; false when the counter already holds
@@ -136,14 +129,16 @@ b32 job_submit_after(JobCounter* c, JobFn fn, const void* payload, usize size);
    instead of using job_submit_after's automatic one. */
 void job_counter_dec(JobCounter* c);
 
-/* Remaining decrements. */
+/* Remaining decrements. Reaching zero is not enough to free: the last
+   decrementer may still be publishing continuations. Wait on the counter. */
 u32 job_counter_count(const JobCounter* c);
 
-/* Returns the counter to the pool (bumps its generation). Only after every
-   decrement happened; ASSERTs otherwise. */
+/* Returns the counter to the pool (bumps its generation on the next claim).
+   Call only after jobs_wait returned, or after the last decrement completed
+   synchronously on the calling thread with no wait needed; ASSERTs otherwise. */
 void job_counter_free(JobCounter* c);
 
-/* External threads only (CLAUDE.md section 5): waits for the counter while
+/* External threads only: waits for the counter while
    running other jobs, so the pool keeps making progress. ctx is the caller's
    own ThreadCtx and is handed to every job it runs — waiting without one would
    run jobs that cannot allocate scratch, so NULL is refused. */

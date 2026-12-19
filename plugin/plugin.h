@@ -6,8 +6,7 @@
 #include "base/types.h"
 #include "platform/thread.h"
 
-/* Plugin ABI, registry, services and hot reload (ARCHITECTURE section 2,
-   ROADMAP M8, CLAUDE.md section 6).
+/* Plugin ABI, registry, services and hot reload.
 
    The ABI is pure C and a contract that must not be broken silently:
    EngineAPI and PluginDesc grow only by appending fields at the end, and any
@@ -25,14 +24,17 @@
    Owner binding: every subscription, service and background job a plugin
    creates is recorded under its OwnerId, and the registry removes all of them
    before the module is unloaded or reloaded. init runs once, on first load;
-   a reloaded plugin re-creates its bindings in on_reload. */
+   a reloaded plugin re-creates its bindings in on_reload. A failed reload is
+   transactional: old state, module, fault flag, subscriptions, services and
+   change hooks all remain live, and new bindings are removed before the
+   failed module is unloaded. */
 
 #define PLUGIN_API_VERSION 1u
 #define PLUGIN_NAME_MAX 64
 #define PLUGIN_MAX_DEPS 8
 #define PLUGIN_MAX_PLUGINS 32
 #define PLUGIN_MAX_SERVICES 64
-#define PLUGIN_RELOAD_POLL_MS 250u /* mtime poll interval (ROADMAP M8 step 4) */
+#define PLUGIN_RELOAD_POLL_MS 250u /* mtime poll interval */
 
 /* Log levels, matching host/log.h's LogLevel. plugin.c static-asserts that the
    two agree, so a plugin never includes a host header. */
@@ -123,15 +125,26 @@ STATIC_ASSERT(offsetof(PluginDesc, struct_size) == 4, "struct_size follows api_v
 STATIC_ASSERT(offsetof(EngineAPI, api_version) == 0, "api_version is first");
 STATIC_ASSERT(offsetof(EngineAPI, struct_size) == 4, "struct_size follows api_version");
 
-#if defined(_WIN32)
+/* `HOST_PLUGINS_STATIC` is defined on the host unity TU for a static-plugin
+   exe (release): no DLL loading or reload code is compiled into that binary.
+   The load/reload declarations remain and are satisfied by refusal stubs. */
+#if !defined(HOST_PLUGINS_STATIC)
+#define PLUGIN_HOT_RELOAD 1
+#else
+#define PLUGIN_HOT_RELOAD 0
+#endif
+
+#if defined(PLUGIN_STATIC)
+#define PLUGIN_EXPORT
+#elif defined(_WIN32)
 #define PLUGIN_EXPORT __declspec(dllexport)
 #else
 #define PLUGIN_EXPORT __attribute__((visibility("default")))
 #endif
 
 #if defined(PLUGIN_BUILD)
-/* The one export (CLAUDE.md section 6). Declared here so a plugin TU has the
-   prototype -Wmissing-prototypes wants; the host resolves it by name. */
+/* The one export. Declared here so a plugin TU has the prototype
+   -Wmissing-prototypes wants; the host resolves it by name. */
 PLUGIN_EXPORT PluginDesc* plugin_get_desc(void);
 #endif
 
@@ -175,9 +188,12 @@ void plugin_update_all(PluginRegistry* r, ThreadCtx* ctx, f32 dt);
 u32 plugin_reload_check(PluginRegistry* r, ThreadCtx* ctx);
 
 /* Reloads one plugin now, ignoring the poll interval. False on a failed
-   reload, which leaves the old module and state in place (invariant 4). */
+   reload, which rolls back state, module, fault flag and every binding. The
+   check is for the frame barrier only; ctx helps drain owner jobs. */
 b32 plugin_reload(PluginRegistry* r, Plugin* p, ThreadCtx* ctx);
 
+/* Cancels and drains the plugin's jobs before unloading its code. ctx may be
+   NULL when a context exists; the workers still drain the pool. */
 void plugin_unload(PluginRegistry* r, Plugin* p);
 void plugin_unload_all(PluginRegistry* r);
 
@@ -229,5 +245,21 @@ b32   services_ref(Services* s, const char* name, u32 version, ServiceRef* out);
 b32   services_on_change(Services* s, const char* name, u32 version, ServiceChangeFn fn,
                          void* user, OwnerId owner);
 u32   services_count(const Services* s);
+
+/* Internal rollback snapshot: one entry per slot this owner provides or has
+   a change hook on. Used by plugin reload to restore old bindings after a
+   failed attempt without leaving new ones pointing into unloaded code. */
+typedef struct ServiceBindingSnapshot {
+    char           name[PLUGIN_NAME_MAX];
+    u32            version;
+    b32            has_vtable;
+    void*          vtable;
+    b32            has_change;
+    ServiceChangeFn change;
+    void*          change_user;
+} ServiceBindingSnapshot;
+
+b32 services_snapshot_owner(const Services* s, OwnerId owner, ServiceBindingSnapshot* out,
+                            u32 cap, u32* out_count);
 
 #endif

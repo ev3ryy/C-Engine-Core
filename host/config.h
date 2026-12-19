@@ -3,10 +3,8 @@
 
 #include "base/types.h"
 
-/* Host configuration: a small POD struct with defaults, overridden from
-   the command line. No file format yet — M2's loop only needs the timing
-   knobs, and a config file is a feature nobody has asked for (CLAUDE.md
-   section 1: if a feature is not needed now, do not write it). */
+/* Host configuration: a small POD struct with defaults, overridden from the
+   command line. No file format: the loop only needs the timing knobs. */
 
 typedef struct LoopConfig {
     u64 fixed_step_ns; /* default 1 ms */
@@ -17,7 +15,7 @@ typedef struct LoopConfig {
 typedef struct HostConfig {
     LoopConfig loop;
     u32        max_frames; /* 0 = run until quit */
-    /* M7. Headless by default: CI and `build test` never open a window. */
+    /* Headless by default: CI and `build test` never open a window. */
     b32        open_window;
     u32        win_w;
     u32        win_h;

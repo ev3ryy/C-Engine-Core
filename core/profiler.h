@@ -6,21 +6,20 @@
 #include "base/types.h"
 #include "platform/thread.h"
 
-/* Profiler (ARCHITECTURE section 2, ROADMAP M3).
+/* Profiler.
 
    Zero cost when disabled: with PROF_ENABLED=0 PROF_ZONE expands to nothing
    and no record is ever written.
 
-   A record is {ticks, zone | kind, arg} and is 16 bytes as ARCHITECTURE
-   section 2 specifies, so `arg` is a u32. Each thread appends to its own
-   single-producer ring without locks; the host drains every ring only at the
-   frame barrier, into the flight recorder, which is what the trace export and
-   the M9 crash dump read.
+   A record is {ticks, zone | kind, arg} and is 16 bytes, so `arg` is a u32.
+   Each thread appends to its own single-producer ring without locks; the host
+   drains every ring only at the frame barrier, into the flight recorder,
+   which is what the trace export and the crash dump read.
 
    A zone is an interned id, not a string pointer: the callsite holds the id
    prof_zone_id returned, so the recording path hashes nothing and a plugin
-   literal cannot go stale after a reload (CLAUDE.md section 6). The copy the
-   profiler keeps is host memory and outlives the DLL.
+   literal cannot go stale after a reload. The copy the profiler keeps is
+   host memory and outlives the DLL.
 
    Collection is frame-granular, so a zone must not cross the frame barrier: a
    PROF_ZONE opened before prof_frame_mark and closed after it is closed at
@@ -54,9 +53,9 @@ typedef struct Profiler Profiler;
 Profiler* prof_init(Allocator* a, const ProfConfig* cfg);
 void      prof_shutdown(Profiler* p); /* every ring detached and drained */
 
-/* Installs p into ctx->prof (ROADMAP 1.6): records then leave that thread's
-   ring as they are made. False when max_threads is reached. Detach releases
-   the ring and must happen before the context and its thread go away. */
+/* Installs p into ctx->prof: records then leave that thread's ring as they are
+   made. False when max_threads is reached. Detach releases the ring and must
+   happen before the context and its thread go away. */
 b32  prof_attach(Profiler* p, ThreadCtx* ctx);
 void prof_detach(Profiler* p, ThreadCtx* ctx);
 
@@ -127,8 +126,8 @@ void prof_stats(const Profiler* p, ProfStats* out);
 b32  prof_trace_write(Profiler* p, Allocator* a, Str* out);
 void prof_trace_free(Allocator* a, Str out);
 
-/* The recorder as text: allocation-free and lock-free, so M9 can call it from
-   an unhandled-exception filter. */
+/* The recorder as text: no engine allocations or locks, so it can be called
+   from a best-effort unhandled-exception filter. */
 b32 prof_crash_dump(Profiler* p, Str path);
 
 #endif

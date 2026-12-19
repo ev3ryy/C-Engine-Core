@@ -100,6 +100,15 @@ b32 platform_fs_copy(Str src, Str dst) {
 
     const int in = open(a.buf, O_RDONLY | O_CLOEXEC);
     if (in < 0) return 0;
+    /* Copying a file onto itself (or a hard link to it) would truncate the
+       source before reading: refuse it. */
+    struct stat si;
+    struct stat di;
+    if (fstat(in, &si) == 0 && stat(b.buf, &di) == 0 &&
+        si.st_dev == di.st_dev && si.st_ino == di.st_ino) {
+        close(in);
+        return 0;
+    }
     const int out = open(b.buf, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (out < 0) {
         close(in);

@@ -15,7 +15,7 @@
 *.dll
 *.exe
 
-# Plugin hot reload artifacts (M8): unique-named DLL copies, PDBs and compile locks
+# Plugin hot reload artifacts: unique-named DLL copies, PDBs and compile locks
 *.lock
 
 # Compiler/tooling caches

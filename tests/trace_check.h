@@ -5,9 +5,7 @@
 
 #include "base/types.h"
 
-/* A minimal JSON reader for the profiler's Chrome Trace output (ROADMAP M3:
-   "parse our own output with a minimal in-tree validator, no external
-   dependency"). Outside the core budget. It validates the syntax strictly —
+/* A minimal JSON reader for the profiler's Chrome Trace output. Outside the core budget. It validates the syntax strictly —
    object/array structure, string escapes, numbers — and collects the events
    of the top-level "traceEvents" array. It understands nothing of Chrome
    Trace beyond what the exporter emits, which is the point: the test asserts

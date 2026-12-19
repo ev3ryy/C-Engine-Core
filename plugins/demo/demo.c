@@ -2,7 +2,7 @@
 
 #include "plugin/plugin.h"
 
-/* The demo plugin (ROADMAP M8 step 7): a tiny counter that shows the whole
+/* The demo plugin: a tiny counter that shows the whole
    contract in one file.
 
    - Its state lives in host memory (`DemoState`), never in a global.
@@ -21,6 +21,12 @@
    plugin and reload it into the newer one; v1's state is only `ticks`. */
 #ifndef DEMO_VERSION
 #define DEMO_VERSION 2
+#endif
+
+/* Test-only variant: on_reload binds then returns failure, and mutates the
+   old_state it was given, so rollback tests cover the transactional path. */
+#ifndef DEMO_RELOAD_FAIL
+#define DEMO_RELOAD_FAIL 0
 #endif
 
 #define DEMO_SERVICE_NAME "demo.counter"
@@ -112,6 +118,12 @@ static void demo_shutdown(void* state) {
 }
 
 static b32 demo_on_reload(EngineAPI* api, void* old_state, void* new_state) {
+#if DEMO_RELOAD_FAIL
+    if (old_state != NULL) ((DemoState*)old_state)->ticks = 999999u;
+    (void)demo_bind(api, new_state);
+    api->log(api, PLUGIN_LOG_INFO, "demo", "reload failure requested");
+    return 0;
+#endif
 #if DEMO_VERSION == 1
     /* v1's state is a bare u64; this build only runs as the OLD side of a
        migration, and the host guarantees new_state is this desc's size. */
@@ -144,7 +156,7 @@ static b32 demo_migrate(const void* old_state, u32 old_version, void* new_state)
     return 0; /* no path from any other version */
 }
 
-/* The one export (CLAUDE.md section 6). */
+/* The one export. */
 PluginDesc* plugin_get_desc(void) {
     static PluginDesc desc;
     desc.api_version = PLUGIN_API_VERSION;

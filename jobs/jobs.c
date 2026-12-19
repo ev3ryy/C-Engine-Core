@@ -5,7 +5,7 @@
 #include "jobs/job_debug.h"
 #include "platform/platform.h"
 
-/* The pool (ARCHITECTURE section 2, ROADMAP M5).
+/* The pool.
 
    Ownership: each worker owns one deque and pushes into it; every other
    submitter (the main thread, a job of another pool, an external thread) goes
@@ -21,9 +21,10 @@
    changed. The timeout is a safety net; a missed wake costs latency, not
    correctness.
 
-   `pending` counts queued plus running jobs. It is incremented after a job is
-   queued and decremented after its function, its counter decrement and its
-   continuations are done, so "pending == 0" is a real quiescence signal. */
+   `pending` counts queued plus running jobs. It is incremented before a job
+   becomes visible and decremented after its function, its counter decrement
+   and its continuations are done, so "pending == 0" is a real quiescence
+   signal. */
 
 enum { JOBS_PARK_TIMEOUT_MS = 20 };
 
@@ -32,13 +33,12 @@ enum { JOBS_PARK_TIMEOUT_MS = 20 };
 JobsConfig jobs_config_default(void) {
     const CpuInfo cpu = platform_cpu_info();
     JobsConfig c;
-    /* Workers = physical cores - 1, the main thread helps (ARCHITECTURE
-       section 2). At least one, so a single-core box cannot wedge a pool whose
-       only "other thread" is idle. */
+    /* Workers = physical cores - 1, the main thread helps. At least one, so a
+       single-core box cannot wedge a pool whose only "other thread" is idle. */
     c.workers = cpu.physical > 1 ? cpu.physical - 1 : 1;
     if (c.workers > JOBS_MAX_WORKERS) c.workers = JOBS_MAX_WORKERS;
-    /* One IO worker when a spare physical core exists; on a hybrid part the
-       placement below keeps it off the P-cores. */
+    /* One IO worker when a spare physical core exists; the pool is separate
+       from frame work so a long IO job cannot starve the frame. */
     c.io_workers = cpu.physical > 2 ? 1 : 0;
     c.deque_cap = 256;
     c.injector_cap = 1024;
@@ -68,7 +68,7 @@ static void jobs_exec(JobPool* pool, ThreadCtx* ctx, Job* j) {
     job_debug_leave(ctx);
 
     if (j->counter != NULL) {
-        if (jobs_counter_dec_gen(j->counter, j->gen)) jobs_counter_queue_deps(j->counter);
+        if (jobs_counter_dec_gen(j->counter, j->gen)) jobs_counter_queue_deps(j->counter, ctx);
     }
 
     /* Acq_rel: pairs with the acquire in jobs_pool_idle, so a waiter that sees
@@ -121,8 +121,8 @@ static b32 job_pool_has_queued(const JobPool* pool) {
     return 0;
 }
 
-/* xorshift victim selection (ARCHITECTURE section 2): cheap, no shared state,
-   and different seeds give different walk orders. */
+/* xorshift victim selection: cheap, no shared state, and different seeds give
+   different walk orders. */
 static u32 job_pool_next_random(u32* state, u32 bound) {
     u32 x = *state;
     x ^= x << 13;
@@ -303,20 +303,27 @@ static void job_pool_destroy(JobPool* pool) {
 Jobs* jobs_init(Allocator* a, const JobsConfig* cfg) {
     ASSERT(a != NULL);
     ASSERT(cfg != NULL);
-    if (cfg->workers == 0 || cfg->workers + cfg->io_workers > JOBS_MAX_TOTAL_WORKERS) return NULL;
-    if (!mem_is_pow2(cfg->deque_cap) || cfg->deque_cap < JOB_DEQUE_MIN_CAP) return NULL;
-    if (!mem_is_pow2(cfg->injector_cap) || cfg->injector_cap < 2) return NULL;
-    if (cfg->max_counters < 1 || cfg->max_counters > JOBS_MAX_COUNTERS) return NULL;
+    JobsConfig eff = *cfg;
+    if (eff.workers == 0) {
+        const CpuInfo cpu = platform_cpu_info();
+        eff.workers = cpu.physical > 1 ? cpu.physical - 1 : 1;
+        if (eff.workers > JOBS_MAX_WORKERS) eff.workers = JOBS_MAX_WORKERS;
+    }
+    if (eff.workers > JOBS_MAX_WORKERS || eff.io_workers > JOBS_MAX_WORKERS) return NULL;
+    if ((u64)eff.workers + (u64)eff.io_workers > JOBS_MAX_TOTAL_WORKERS) return NULL;
+    if (!mem_is_pow2(eff.deque_cap) || eff.deque_cap < JOB_DEQUE_MIN_CAP) return NULL;
+    if (!mem_is_pow2(eff.injector_cap) || eff.injector_cap < 2) return NULL;
+    if (eff.max_counters < 1 || eff.max_counters > JOBS_MAX_COUNTERS) return NULL;
 
     Jobs* js = (Jobs*)mem_alloc(a, sizeof(Jobs), CACHE_LINE);
     if (js == NULL) return NULL;
     mem_zero(js, sizeof *js);
     js->alloc = *a;
-    js->cfg = *cfg;
-    js->has_io = cfg->io_workers != 0;
+    js->cfg = eff;
+    js->has_io = eff.io_workers != 0;
 
-    if (!job_pool_create(js, &js->frame, 0, cfg->workers)) goto fail;
-    if (js->has_io && !job_pool_create(js, &js->io, 1, cfg->io_workers)) goto fail;
+    if (!job_pool_create(js, &js->frame, 0, eff.workers)) goto fail;
+    if (js->has_io && !job_pool_create(js, &js->io, 1, eff.io_workers)) goto fail;
     /* Threads start last: job_worker_main requires every array to be in place. */
     if (!job_pool_start(&js->frame)) goto fail;
     if (js->has_io && !job_pool_start(&js->io)) goto fail;
@@ -331,17 +338,18 @@ fail:
 
 void jobs_shutdown(Jobs* js) {
     if (js == NULL) return;
-    /* The caller is an external thread (CLAUDE.md section 5: it may wait) and
-       helps with everything still queued before the workers stop. A job that
-       never completes hangs here, which is the failure it would cause anyway. */
+    /* The caller is an external thread and helps with everything still queued
+       before the workers stop. A job that never completes hangs here, which is
+       the failure it would cause anyway. */
     ThreadCtx* ctx = platform_thread_ctx();
-    while (!jobs_pool_idle(&js->frame)) {
-        if (!jobs_pool_run_one(&js->frame, ctx)) platform_yield();
-    }
-    if (js->has_io) {
-        while (!jobs_pool_idle(&js->io)) {
-            if (!jobs_pool_run_one(&js->io, ctx)) platform_yield();
+    for (;;) {
+        if (jobs_pool_idle(&js->frame) && (!js->has_io || jobs_pool_idle(&js->io))) break;
+        if (ctx != NULL) {
+            if (!jobs_pool_idle(&js->frame) && jobs_pool_run_one(&js->frame, ctx)) continue;
+            if (js->has_io && !jobs_pool_idle(&js->io) &&
+                jobs_pool_run_one(&js->io, ctx)) continue;
         }
+        platform_yield();
     }
     job_pool_destroy(&js->io);
     job_pool_destroy(&js->frame);
@@ -373,8 +381,6 @@ static b32 job_push(JobPool* pool, JobFn fn, const void* payload, usize size, u3
 /* Runs the body on this thread, with the nesting depth the debug rules read. */
 static void job_run_now(ThreadCtx* ctx, JobFn fn, void* payload) {
     job_debug_enter(ctx);
-    /* The callback takes a mutable pointer because a job's copy is mutable;
-       the inline paths hand the caller's object through unchanged. */
     fn(ctx, payload);
     job_debug_leave(ctx);
 }
@@ -404,11 +410,20 @@ b32 job_submit_io_counted(Jobs* js, JobCounter* c, JobFn fn, const void* payload
     return job_push(&js->io, fn, payload, size, JOB_PRIO_LOW, c);
 }
 
-void job_fallback_counted(ThreadCtx* ctx, JobCounter* c, JobFn fn, const void* payload) {
+void job_fallback_counted(ThreadCtx* ctx, JobCounter* c, JobFn fn, const void* payload,
+                          usize size) {
     ASSERT(fn != NULL);
     ASSERT(c != NULL);
-    job_run_now(ctx, fn, (void*)payload);
-    job_counter_dec(c);
+    ASSERT(size <= JOBS_PAYLOAD_MAX);
+    if (size > JOBS_PAYLOAD_MAX) size = JOBS_PAYLOAD_MAX;
+    /* Match the queued path: the callback receives a mutable inline copy. */
+    u8 copy[JOBS_PAYLOAD_MAX];
+    if (size != 0) {
+        if (payload != NULL) mem_copy(copy, payload, size);
+        else mem_zero(copy, size);
+    }
+    job_run_now(ctx, fn, size != 0 ? copy : NULL);
+    if (jobs_counter_dec_gen(c, c->gen)) jobs_counter_queue_deps(c, ctx);
 }
 
 void job_run_inline(ThreadCtx* ctx, JobFn fn, void* payload) {

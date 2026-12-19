@@ -17,18 +17,17 @@
    The ring is single-producer/single-consumer. The writer owns `write` and
    publishes each record with a release store; the collector owns `read` and
    publishes its progress with a release store the writer loads before making
-   room. Neither side needs a read-modify-write for the ring itself, which is
-   what ARCHITECTURE section 2 means by "without atomics": no lock and no CAS
-   on the recording path. A full ring drops the record and counts it —
-   overwriting would race the collector's reads. */
+   room. Neither side needs a read-modify-write for the ring itself: no lock
+   and no CAS on the recording path. A full ring drops the record and counts
+   it — overwriting would race the collector's reads. */
 
 typedef struct ProfStatsSlot {
     u64 records;   /* parsed by the collector */
     u64 unmatched;
 } ProfStatsSlot;
 
-/* The 16 bytes ARCHITECTURE section 2 asks for. Kind and zone share one word
-   with arg; zone ids only grow, so parse order is begin before use. */
+/* A 16-byte record. Kind and zone share one word with arg; zone ids only
+   grow, so parse order is begin before use. */
 enum {
     KIND_NONE = 0,
     KIND_BEGIN = 1,
@@ -75,13 +74,15 @@ typedef struct RingCollect {
         u64 t_begin;
         u32 arg;
         u16 zone;
-        u16 open; /* 1: a span; 0: an overflow marker */
+        u16 open; /* 1: a span; 0: an unused entry (kept for release) */
     } open[PROF_STACK_DEPTH];
-    u32 depth; /* entries in use, overflow included */
+    u32 depth; /* total open spans, including ones past PROF_STACK_DEPTH */
     u64 last_mark; /* ticks of the newest barrier mark seen this frame */
 } RingCollect;
 
-/* One frame's spans, recycled by frame % flight_frames. */
+/* One frame's spans, recycled by frame % flight_frames. frame/count/t_first/
+   t_last are accessed atomically so a crash dump on another thread sees a
+   consistent snapshot of what the collector has published. */
 typedef struct SpanSlot {
     u32      frame; /* 0 = never used (frame numbers start at 1) */
     u32      count;
@@ -107,7 +108,7 @@ struct Profiler {
     /* zone table: open addressing, id = slot + 1, ids grow and are never reused */
     u32*        zone_hash; /* full hash; meaningful only where zone_id != 0 */
     u16*        zone_id;   /* 0 = empty slot */
-    u16*        slot_of_id; /* id - 1 -> slot */
+    u32*        slot_of_id; /* id -> table slot */
     char (*names)[PROF_NAME_MAX + 1];
     u32         zone_count;
     u32         zone_mask;
@@ -171,7 +172,7 @@ static b32 prof_alloc_tables(Profiler* p) {
        indexed by an id (1..max_zones), so it needs max_zones+1. */
     p->zone_hash = (u32*)mem_alloc(a, (usize)sizeof(u32) * (p->zone_mask + 1), 16);
     p->zone_id = (u16*)mem_alloc(a, (usize)sizeof(u16) * (p->zone_mask + 1), 2);
-    p->slot_of_id = (u16*)mem_alloc(a, (usize)sizeof(u16) * (c->max_zones + 1), 2);
+    p->slot_of_id = (u32*)mem_alloc(a, (usize)sizeof(u32) * (c->max_zones + 1), 4);
     p->names = (char (*)[PROF_NAME_MAX + 1])mem_alloc(
         a, (usize)sizeof(char) * (PROF_NAME_MAX + 1) * (p->zone_mask + 1), 1);
     if (p->rings == NULL || p->collect == NULL || p->slots == NULL || p->slot_bytes == NULL ||
@@ -215,7 +216,7 @@ static void prof_free_tables(Profiler* p) {
     if (p->slot_bytes != NULL) mem_free(a, p->slot_bytes, sizeof(usize) * c->flight_frames, 16);
     if (p->zone_hash != NULL) mem_free(a, p->zone_hash, (usize)sizeof(u32) * (p->zone_mask + 1), 16);
     if (p->zone_id != NULL) mem_free(a, p->zone_id, (usize)sizeof(u16) * (p->zone_mask + 1), 2);
-    if (p->slot_of_id != NULL) mem_free(a, p->slot_of_id, (usize)sizeof(u16) * (c->max_zones + 1), 2);
+    if (p->slot_of_id != NULL) mem_free(a, p->slot_of_id, (usize)sizeof(u32) * (c->max_zones + 1), 4);
     if (p->names != NULL) {
         mem_free(a, p->names, (usize)sizeof(char) * (PROF_NAME_MAX + 1) * (p->zone_mask + 1), 1);
     }
@@ -233,10 +234,11 @@ Profiler* prof_init(Allocator* a, const ProfConfig* cfg) {
     ASSERT(c->flight_frames != 0 && c->spans_per_frame != 0 && c->max_threads != 0);
     ASSERT(c->max_zones != 0 && c->max_zones <= PROF_ZONE_MAX);
     if (!mem_is_pow2(c->ring_cap) || c->flight_frames == 0 || c->spans_per_frame == 0 ||
-        c->max_threads == 0 || c->max_zones == 0 || c->max_zones > PROF_ZONE_MAX) {
+        c->max_threads == 0 || c->max_threads > 0xFFFFu || c->max_zones == 0 ||
+        c->max_zones > PROF_ZONE_MAX || c->ring_cap > (1u << 20) ||
+        c->spans_per_frame > (1u << 20) || c->flight_frames > (1u << 20)) {
         return NULL;
     }
-
     Profiler* p = (Profiler*)mem_alloc(a, sizeof(Profiler), 16);
     if (p == NULL) return NULL;
     mem_zero(p, sizeof *p);
@@ -258,7 +260,7 @@ void prof_shutdown(Profiler* p) {
         const ProfRing* r = &p->rings[i];
         /* A live writer would store through a freed ring, and a record still
            in the ring would be lost silently. Drain or collect first. */
-        VERIFY(r->claimed == 0);
+        VERIFY(__atomic_load_n(&r->claimed, __ATOMIC_ACQUIRE) == 0);
         VERIFY(__atomic_load_n(&r->write, __ATOMIC_ACQUIRE) ==
                __atomic_load_n(&r->read, __ATOMIC_ACQUIRE));
     }
@@ -279,11 +281,10 @@ b32 prof_attach(Profiler* p, ThreadCtx* ctx) {
             /* Attach does not touch the ring's cursor: a detached ring can
                still hold records the next collect has to see (its owner
                left without one), and rewinding the writable window under a
-               live consumer would lose them. At max_threads the slot picked
-               has pending records only if the host already has 64 rings and
-               reconfigured without a drain — a host bug the assertion names.
-               The kept span stack belongs to those records; it is never
-               reset here. */
+               live consumer would lose them. A ring picked at max_threads
+               with pending records means the host reconfigured without a
+               drain; the assertion names that bug. The kept span stack
+               belongs to those records and is never reset here. */
             ASSERT(__atomic_load_n(&p->rings[i].write, __ATOMIC_ACQUIRE) ==
                    __atomic_load_n(&p->rings[i].read, __ATOMIC_ACQUIRE));
             ctx->prof = &p->rings[i];
@@ -355,32 +356,39 @@ void prof_frame_mark(ThreadCtx* ctx) {
 
 /* ---- zone registry ---- */
 
-/* The full hash is stored and occupancy is zone_id[i] != 0: folding a "live"
-   bit into the hash would make two names that differ only in that bit share
-   an id, which is exactly the aliasing the registry exists to prevent. */
-static u32 prof_zone_slot(const Profiler* p, u32 h) {
-    u32 i = (u32)((h * 0x9E3779B1u) >> 8) & p->zone_mask;
-    for (;;) {
-        if (p->zone_id[i] == 0 || p->zone_hash[i] == h) return i;
-        i = (i + 1) & p->zone_mask;
-    }
+/* Truncate a UTF-8 name at PROF_NAME_MAX without splitting a codepoint; a
+   partially cut sequence would make the JSON trace invalid. */
+static usize prof_name_len(const char* ptr, usize len) {
+    if (len <= PROF_NAME_MAX) return len;
+    usize cut = PROF_NAME_MAX;
+    while (cut > 0 && ((u8)ptr[cut] & 0xC0) == 0x80) --cut;
+    return cut;
 }
 
+/* The full hash is stored and occupancy is zone_id[i] != 0. Equal hashes are
+   still compared by name, so two distinct strings never alias to one id. */
 ProfZoneId prof_zone_id(Profiler* p, const char* name) {
     ASSERT(p != NULL);
     if (name == NULL) return PROF_ZONE_NONE;
     Str s = str_from_cstr(name);
-    if (s.len > PROF_NAME_MAX) s.len = PROF_NAME_MAX;
+    s.len = prof_name_len(s.ptr, s.len);
     const u32 h = (u32)hash_bytes(s.ptr, s.len);
 
-    const u32 slot = prof_zone_slot(p, h);
-    if (p->zone_id[slot] != 0) return p->zone_id[slot];
+    u32 slot = (u32)((h * 0x9E3779B1u) >> 8) & p->zone_mask;
+    for (;;) {
+        if (p->zone_id[slot] == 0) break;
+        if (p->zone_hash[slot] == h && p->names[slot][s.len] == '\0' &&
+            (s.len == 0 || memcmp(p->names[slot], s.ptr, s.len) == 0)) {
+            return p->zone_id[slot];
+        }
+        slot = (slot + 1) & p->zone_mask;
+    }
     if (p->zone_count >= p->cfg.max_zones) return PROF_ZONE_NONE;
 
     const ProfZoneId id = (ProfZoneId)(p->zone_count + 1); /* 0 is NONE */
     p->zone_hash[slot] = h;
     p->zone_id[slot] = id;
-    p->slot_of_id[id] = (u16)slot;
+    p->slot_of_id[id] = slot;
     mem_set(p->names[slot], 0, PROF_NAME_MAX + 1);
     if (s.len != 0) mem_copy(p->names[slot], s.ptr, s.len);
     ++p->zone_count;
@@ -406,41 +414,55 @@ static SpanSlot* span_slot_ensure(Profiler* p, u32 frame) {
     if (s == NULL) {
         /* Allocated on first use and recycled from then on: a shallow profile
            never pays for a deep frame's slots. The size is recorded so the
-           shutdown can free it without recomputing the config. */
+           shutdown can free it without recomputing the config. All fields are
+           initialised before the pointer is published for crash readers. */
         const usize bytes = sizeof(SpanSlot) + (usize)p->cfg.spans_per_frame * sizeof(ProfSpan);
         s = (SpanSlot*)mem_alloc(p->alloc, bytes, 16);
         if (s == NULL) return NULL;
-        s->frame = 0;
+        __atomic_store_n(&s->frame, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->count, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->t_first, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->t_last, 0, __ATOMIC_RELAXED);
         p->slot_bytes[idx] = bytes;
-        p->slots[idx] = s;
+        __atomic_store_n(&p->slots[idx], s, __ATOMIC_RELEASE);
     }
-    if (s->frame != frame) {
-        s->frame = frame;
-        s->count = 0;
-        s->t_first = 0;
-        s->t_last = 0;
+    if (__atomic_load_n(&s->frame, __ATOMIC_RELAXED) != frame) {
+        __atomic_store_n(&s->count, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->t_first, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->t_last, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->frame, frame, __ATOMIC_RELEASE);
     }
     return s;
 }
 
 static void span_push(SpanSlot* s, const ProfConfig* c, ProfStatsSlot* st, u16 thread,
                       ProfZoneId zone, u32 arg, u64 t0, u64 t1) {
-    if (s == NULL || s->count >= c->spans_per_frame) {
+    if (s == NULL) {
+        ++st->unmatched;
+        return;
+    }
+    const u32 count = __atomic_load_n(&s->count, __ATOMIC_RELAXED);
+    if (count >= c->spans_per_frame) {
         ++st->unmatched; /* counted, not stored */
         return;
     }
-    ProfSpan* sp = &s->store[s->count++];
+    ProfSpan* sp = &s->store[count];
     sp->t_begin = t0;
     sp->t_end = t1;
     sp->arg = arg;
     sp->zone = zone;
     sp->thread = thread;
-    if (s->t_first == 0 || t0 < s->t_first) s->t_first = t0;
-    if (t1 > s->t_last) s->t_last = t1;
+    /* Release publishes the span before the crash dump can see the new count. */
+    __atomic_store_n(&s->count, count + 1, __ATOMIC_RELEASE);
+    const u64 tf = __atomic_load_n(&s->t_first, __ATOMIC_RELAXED);
+    if (tf == 0 || t0 < tf) __atomic_store_n(&s->t_first, t0, __ATOMIC_RELAXED);
+    if (t1 > __atomic_load_n(&s->t_last, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&s->t_last, t1, __ATOMIC_RELAXED);
+    }
 }
 
-/* Closes the innermost open entry at t; an overflow marker closes without a
-   span, which is how the stack stays balanced past PROF_STACK_DEPTH. */
+/* Closes the innermost open entry at t. Entries past PROF_STACK_DEPTH are not
+   stored, so the first PROF_STACK_DEPTH spans keep their real zone and time. */
 static void ring_close_top(Profiler* p, SpanSlot* slot, u32 ring, u64 t) {
     RingCollect* c = &p->collect[ring];
     if (c->depth == 0) {
@@ -448,6 +470,7 @@ static void ring_close_top(Profiler* p, SpanSlot* slot, u32 ring, u64 t) {
         return;
     }
     --c->depth;
+    if (c->depth >= PROF_STACK_DEPTH) return;
     if (c->open[c->depth].open == 0) return;
     span_push(slot, &p->cfg, &p->stats, (u16)ring, (ProfZoneId)c->open[c->depth].zone,
               c->open[c->depth].arg, c->open[c->depth].t_begin, t);
@@ -473,20 +496,14 @@ static void collect_ring(Profiler* p, u32 ring, SpanSlot* slot) {
 
         switch (kind) {
         case KIND_BEGIN:
-            if (c->depth >= PROF_STACK_DEPTH) {
-                /* Too deep to store. Once a marker is on top, deeper begins
-                   only bump the overflow count; the first marker is kept so
-                   the stack closes in balance. */
-                if (c->open[PROF_STACK_DEPTH - 1].open != 0) {
-                    memset(&c->open[PROF_STACK_DEPTH - 1], 0, sizeof c->open[0]);
-                }
-                ++p->stats.unmatched;
-                continue;
+            if (c->depth < PROF_STACK_DEPTH) {
+                c->open[c->depth].t_begin = rec.b;
+                c->open[c->depth].arg = arg;
+                c->open[c->depth].zone = zone;
+                c->open[c->depth].open = 1;
+            } else {
+                ++p->stats.unmatched; /* too deep to store; depth still counts it */
             }
-            c->open[c->depth].t_begin = rec.b;
-            c->open[c->depth].arg = arg;
-            c->open[c->depth].zone = zone;
-            c->open[c->depth].open = 1;
             ++c->depth;
             break;
         case KIND_END:
@@ -505,9 +522,10 @@ static void collect_ring(Profiler* p, u32 ring, SpanSlot* slot) {
     if (c->depth == 0) {
         /* Nothing left open. A frame that recorded only a mark still needs a
            bracket time, so its span carries the mark rather than zero. */
-        if (slot != NULL && c->last_mark != 0 && slot->t_first == 0) {
-            slot->t_first = c->last_mark;
-            slot->t_last = c->last_mark;
+        if (slot != NULL && c->last_mark != 0 &&
+            __atomic_load_n(&slot->t_first, __ATOMIC_RELAXED) == 0) {
+            __atomic_store_n(&slot->t_first, c->last_mark, __ATOMIC_RELAXED);
+            __atomic_store_n(&slot->t_last, c->last_mark, __ATOMIC_RELAXED);
         }
         return;
     }
@@ -516,7 +534,10 @@ static void collect_ring(Profiler* p, u32 ring, SpanSlot* slot) {
        all the begin's own time stands in. */
     u64 t_end = newest;
     if (c->last_mark > t_end) t_end = c->last_mark;
-    if (t_end == 0) t_end = c->open[c->depth - 1].t_begin;
+    if (t_end == 0) {
+        const u32 top = c->depth < PROF_STACK_DEPTH ? c->depth - 1 : PROF_STACK_DEPTH - 1;
+        t_end = c->open[top].t_begin;
+    }
     while (c->depth > 0) ring_close_top(p, slot, ring, t_end);
 }
 
@@ -577,40 +598,42 @@ void prof_stats(const Profiler* p, ProfStats* out) {
     out->threads = 0;
     out->frames_kept = 0;
     for (u32 i = 0; i < p->cfg.max_threads; ++i) {
-        if (p->rings[i].claimed != 0) ++out->threads;
+        if (__atomic_load_n(&p->rings[i].claimed, __ATOMIC_RELAXED) != 0) ++out->threads;
         out->dropped += __atomic_load_n(&p->rings[i].dropped, __ATOMIC_RELAXED);
     }
     for (u32 i = 0; i < p->cfg.flight_frames; ++i) {
-        if (p->slots[i] != NULL && p->slots[i]->frame != 0) ++out->frames_kept;
+        SpanSlot* s = __atomic_load_n(&p->slots[i], __ATOMIC_ACQUIRE);
+        if (s != NULL && __atomic_load_n(&s->frame, __ATOMIC_ACQUIRE) != 0) ++out->frames_kept;
     }
 }
 
 /* ---- trace export ----
-   One pass into a growable buffer: every byte is written once, the result has
-   no spare capacity, and there is no size-estimation pass to drift from the
-   writer. */
+   Two passes over the same writer: a dry run measures the exact size, then the
+   buffer is allocated once and the writer fills it with no spare capacity. */
 
 typedef struct TraceBuf {
     Allocator* alloc;
     char*      ptr;
     usize      len;
     usize      cap;
+    b32        dry;
     b32        failed;
     b32        need_comma; /* a trace event was already written */
 } TraceBuf;
 
 static void tb_put(TraceBuf* b, const char* s, usize n) {
     if (b->failed) return;
+    if (b->len > (usize)-1 - n) {
+        b->failed = 1;
+        return;
+    }
+    if (b->dry) {
+        b->len += n;
+        return;
+    }
     if (b->len + n > b->cap) {
-        usize cap = b->cap ? b->cap : 4096;
-        while (cap < b->len + n) cap <<= 1;
-        char* np = (char*)mem_realloc(b->alloc, b->ptr, b->cap, cap, 16);
-        if (np == NULL) {
-            b->failed = 1;
-            return;
-        }
-        b->ptr = np;
-        b->cap = cap;
+        b->failed = 1;
+        return;
     }
     mem_copy(b->ptr + b->len, s, n);
     b->len += n;
@@ -701,49 +724,68 @@ static void tb_frame_mark(TraceBuf* b, const Profiler* p, const char* ph, u32 fr
     tb_str(b, "}");
 }
 
+static void trace_render(TraceBuf* b, const Profiler* p) {
+    tb_str(b, "{\"displayTimeUnit\":\"ms\",\"profiler\":{\"ticks_per_sec\":");
+    tb_u64(b, p->ticks_per_sec);
+    tb_str(b, ",\"ticks_base\":");
+    tb_u64(b, p->tsc_base);
+    tb_str(b, ",\"ns_base\":");
+    tb_u64(b, p->ns_base);
+    tb_str(b, "},\"traceEvents\":[");
+
+    /* One track per attached ring, so a thread's spans do not pile onto the
+       frame track. */
+    for (u32 i = 0; i < p->cfg.max_threads; ++i) {
+        if (__atomic_load_n(&p->rings[i].claimed, __ATOMIC_RELAXED) == 0) continue;
+        tb_event_begin(b);
+        tb_str(b, "{\"name\":\"thread ");
+        tb_u64(b, i);
+        tb_str(b, "\",\"ph\":\"M\",\"pid\":1,\"tid\":");
+        tb_u64(b, (u64)i + 1);
+        tb_str(b, ",\"cat\":\"thread_name\"}");
+    }
+
+    for (u32 f = 0; f < p->cfg.flight_frames; ++f) {
+        const SpanSlot* s = __atomic_load_n(&p->slots[f], __ATOMIC_ACQUIRE);
+        if (s == NULL) continue;
+        if (__atomic_load_n(&s->frame, __ATOMIC_ACQUIRE) == 0) continue;
+        const u32 frame = __atomic_load_n(&s->frame, __ATOMIC_ACQUIRE);
+        const u32 count = __atomic_load_n(&s->count, __ATOMIC_ACQUIRE);
+        if (count > p->cfg.spans_per_frame) continue;
+        const u64 t_first = __atomic_load_n(&s->t_first, __ATOMIC_ACQUIRE);
+        const u64 t_last = __atomic_load_n(&s->t_last, __ATOMIC_ACQUIRE);
+        tb_frame_mark(b, p, "B", frame, t_first);
+        for (u32 i = 0; i < count; ++i) tb_span(b, p, &s->store[i]);
+        tb_frame_mark(b, p, "E", frame, t_last);
+    }
+    tb_str(b, "]}\n");
+}
+
 b32 prof_trace_write(Profiler* p, Allocator* a, Str* out) {
     ASSERT(p != NULL && a != NULL && out != NULL);
     out->ptr = NULL;
     out->len = 0;
 
+    TraceBuf dry;
+    mem_zero(&dry, sizeof dry);
+    dry.dry = 1;
+    trace_render(&dry, p);
+    if (dry.failed || dry.len == 0) return 0;
+
+    char* ptr = (char*)mem_alloc(a, dry.len, 16);
+    if (ptr == NULL) return 0;
+
     TraceBuf b;
     mem_zero(&b, sizeof b);
     b.alloc = a;
-
-    tb_str(&b, "{\"displayTimeUnit\":\"ms\",\"profiler\":{\"ticks_per_sec\":");
-    tb_u64(&b, p->ticks_per_sec);
-    tb_str(&b, ",\"ticks_base\":");
-    tb_u64(&b, p->tsc_base);
-    tb_str(&b, ",\"ns_base\":");
-    tb_u64(&b, p->ns_base);
-    tb_str(&b, "},\"traceEvents\":[");
-
-    /* One track per attached ring, so a thread's spans do not pile onto the
-       frame track. */
-    for (u32 i = 0; i < p->cfg.max_threads; ++i) {
-        if (p->rings[i].claimed == 0) continue;
-        tb_event_begin(&b);
-        tb_str(&b, "{\"name\":\"thread ");
-        tb_u64(&b, i);
-        tb_str(&b, "\",\"ph\":\"M\",\"pid\":1,\"tid\":");
-        tb_u64(&b, (u64)i + 1);
-        tb_str(&b, ",\"cat\":\"thread_name\"}");
-    }
-
-    for (u32 f = 0; f < p->cfg.flight_frames; ++f) {
-        const SpanSlot* s = p->slots[f];
-        if (s == NULL || s->frame == 0) continue;
-        tb_frame_mark(&b, p, "B", s->frame, s->t_first);
-        for (u32 i = 0; i < s->count; ++i) tb_span(&b, p, &s->store[i]);
-        tb_frame_mark(&b, p, "E", s->frame, s->t_last);
-    }
-    tb_str(&b, "]}\n");
-
-    if (b.failed || b.ptr == NULL) {
-        if (b.ptr != NULL) mem_free(a, b.ptr, b.cap, 16);
+    b.ptr = ptr;
+    b.cap = dry.len;
+    trace_render(&b, p);
+    if (b.failed || b.len != dry.len) {
+        mem_free(a, ptr, dry.len, 16);
         return 0;
     }
-    out->ptr = b.ptr;
+    out->ptr = ptr;
     out->len = b.len;
     return 1;
 }
@@ -753,8 +795,9 @@ void prof_trace_free(Allocator* a, Str out) {
 }
 
 /* ---- crash dump ----
-   Allocation-free and lock-free so M9 can call it from an exception filter:
-   it reads the recorder and writes one buffer. */
+   No engine allocations or locks, so it can be called as a best-effort dump
+   from an exception filter: it reads the recorder into one small stack buffer
+   and writes it. The collector publishes frame/count/spans atomically. */
 static void dump_append(char* buf, usize cap, usize* len, const char* fmt, ...) {
     if (*len >= cap) return;
     va_list ap;
@@ -768,7 +811,7 @@ static void dump_append(char* buf, usize cap, usize* len, const char* fmt, ...) 
 
 b32 prof_crash_dump(Profiler* p, Str path) {
     ASSERT(p != NULL);
-    char buf[65536];
+    char buf[8192];
     usize len = 0;
 
     dump_append(buf, sizeof buf, &len, "profiler ticks_per_sec %llu ticks_base %llu\n",
@@ -778,12 +821,16 @@ b32 prof_crash_dump(Profiler* p, Str path) {
                 p->zone_count);
 
     for (u32 f = 0; f < p->cfg.flight_frames && len < sizeof buf - 256; ++f) {
-        const SpanSlot* s = p->slots[f];
-        if (s == NULL || s->frame == 0) continue;
-        dump_append(buf, sizeof buf, &len, "frame %u spans %u\n", s->frame, s->count);
+        const SpanSlot* s = __atomic_load_n(&p->slots[f], __ATOMIC_ACQUIRE);
+        if (s == NULL) continue;
+        const u32 frame = __atomic_load_n(&s->frame, __ATOMIC_ACQUIRE);
+        if (frame == 0) continue;
+        const u32 count = __atomic_load_n(&s->count, __ATOMIC_ACQUIRE);
+        if (count > p->cfg.spans_per_frame) continue;
+        dump_append(buf, sizeof buf, &len, "frame %u spans %u\n", frame, count);
         /* The tail is the interesting part of a crash: the last spans made. */
-        const u32 from = s->count > 64 ? s->count - 64 : 0;
-        for (u32 i = from; i < s->count && len < sizeof buf - 256; ++i) {
+        const u32 from = count > 64 ? count - 64 : 0;
+        for (u32 i = from; i < count && len < sizeof buf - 256; ++i) {
             const ProfSpan* sp = &s->store[i];
             dump_append(buf, sizeof buf, &len, "  %s arg %u %llu..%llu t%u\n",
                         prof_zone_name(p, (ProfZoneId)sp->zone), sp->arg,

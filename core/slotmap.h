@@ -6,7 +6,7 @@
 #include "base/compiler.h"
 #include "base/types.h"
 
-/* Slot map (ARCHITECTURE section 2, ROADMAP M4).
+/* Slot map.
 
    A handle is index:32 | generation:24 | type:8; zero is never valid, so a
    zeroed struct means "no handle". Removing an element bumps its slot's
@@ -21,8 +21,7 @@
    slot is in.
 
    Deferring: remove_deferred queues the handle and the element stays live and
-   gettable until the flush. The queue lives in the map, not in a global
-   (CLAUDE.md section 5 forbids global mutable state), so the host decides the
+   gettable until the flush. The queue lives in the map, not in a global, so the host decides the
    barrier schedule by calling the wrapper's flush there. Flushing one entry at
    a time is what lets a wrapper move its value storage on each removal.
 
@@ -56,7 +55,7 @@ static inline u32 slotmap_handle_gen(SlotHandle h) {
 /* Debug tag of a generated map type: FNV-1a of its name, folded to 8 bits and
    never 0, so it cannot turn a live handle into an invalid one. Eight bits
    catch most cross-type use, not all; the C type of the handle catches the
-   rest. Release builds check nothing (ROADMAP M4 risks). */
+   rest. Release builds check nothing. */
 static inline u8 slotmap_type_tag(const char* name) {
     u32 h = 0x811C9DC5u;
     for (const char* p = name; *p != '\0'; ++p) {

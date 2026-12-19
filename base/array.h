@@ -8,8 +8,8 @@
 
 /* Growable typed array via ARRAY_DEFINE. The storage carries the allocator it
    came from, so the value can be moved and freed without threading the
-   allocator through every call (CLAUDE.md section 5: no hidden allocations,
-   but the provenance still travels with the data). */
+   allocator through every call (no hidden allocations; provenance still
+   travels with the data). */
 typedef struct ArrayRaw {
     void* ptr;
     usize len;
@@ -17,8 +17,9 @@ typedef struct ArrayRaw {
     Allocator* alloc;
 } ArrayRaw;
 
-/* Returns the new buffer; updates a->ptr and a->cap in place. */
-void* array_grow(ArrayRaw* a, usize item_size, usize min_cap);
+/* Returns the new buffer and updates a->ptr/a->cap. On failure (OOM or size
+   overflow) returns NULL and leaves a untouched. */
+void* array_grow(ArrayRaw* a, usize item_size, usize align, usize min_cap);
 
 static inline void array_raw_init(ArrayRaw* a, Allocator* alloc) {
     a->ptr = NULL;
@@ -50,20 +51,25 @@ static inline void array_raw_free(ArrayRaw* a, usize item_size, usize align) {
         a->alloc = alloc;                                                          \
     }                                                                              \
                                                                                    \
-    MAYBE_UNUSED static inline void Arr##Name##_reserve(Arr##Name* a, usize min_cap) {          \
-        if (min_cap <= a->cap) return;                                             \
+    /* Returns 0 on OOM/overflow and keeps the old buffer and len intact. */      \
+    MAYBE_UNUSED static inline b32 Arr##Name##_reserve(Arr##Name* a, usize min_cap) {          \
+        if (min_cap <= a->cap) return 1;                                           \
         ArrayRaw r;                                                                \
         r.ptr = a->ptr;                                                            \
         r.len = a->len;                                                            \
         r.cap = a->cap;                                                            \
         r.alloc = a->alloc;                                                        \
-        a->ptr = (T*)array_grow(&r, sizeof(T), min_cap);                           \
+        void* p = array_grow(&r, sizeof(T), _Alignof(T), min_cap);                 \
+        if (p == NULL) return 0;                                                   \
+        a->ptr = (T*)p;                                                            \
         a->cap = r.cap;                                                            \
+        return 1;                                                                  \
     }                                                                              \
                                                                                    \
-    MAYBE_UNUSED static inline void Arr##Name##_push(Arr##Name* a, T v) {                       \
-        Arr##Name##_reserve(a, a->len + 1);                                        \
+    MAYBE_UNUSED static inline b32 Arr##Name##_push(Arr##Name* a, T v) {                       \
+        if (!Arr##Name##_reserve(a, a->len + 1)) return 0;                         \
         a->ptr[a->len++] = v;                                                      \
+        return 1;                                                                  \
     }                                                                              \
                                                                                    \
     MAYBE_UNUSED static inline void Arr##Name##_clear(Arr##Name* a) { a->len = 0; }             \

@@ -4,9 +4,7 @@
 #include "base/mem.h"
 
 /* Arena: reserve once, bump-allocate, commit granules on demand.
-
-   The commit policy is the tunable the roadmap leaves open (ROADMAP M1 risks):
-   a request commits up to the granule containing its last byte, never more, so
+   A request commits up to the granule containing its last byte, never more, so
    sequential small allocations fault in one chunk at a time. reset rewinds and
    decommits the idle tail beyond ARENA_KEEP_GRANULES, which keeps a frame that
    briefly deepens from repeating the faults on the next frame. */
@@ -26,6 +24,9 @@ void arena_destroy(Arena* a) {
 void* arena_alloc(Arena* a, usize size, usize align) {
     ASSERT(size != 0);
     ASSERT(mem_is_pow2(align));
+    /* The base is only guaranteed VM_GRANULE-aligned; larger alignments
+       cannot be honoured by offsetting inside the reservation. */
+    if (align > VM_GRANULE) return NULL;
     const usize start = mem_align_up(a->offset, align);
     if (start > a->vm.reserve || size > a->vm.reserve - start) return NULL;
     const usize end = start + size;

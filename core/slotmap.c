@@ -2,7 +2,7 @@
 
 #include "base/mem.h"
 
-/* Slot map core (ROADMAP M4). Only bookkeeping lives here; values are the
+/* Slot map core. Only bookkeeping lives here; values are the
    typed wrappers' business (slotmap_define.h).
 
    A slot is 8 bytes: a generation and a link. A live slot's link is its dense
@@ -141,7 +141,7 @@ static u32 slotmap_live_slot(const SlotMapRaw* m, SlotHandle h) {
 
 u32 slotmap_raw_dense(const SlotMapRaw* m, SlotHandle h, u8 type) {
     if (h == 0) return SLOTMAP_NONE;
-    /* Type tags are a debug aid only: release builds stay fast (M4 risks). */
+    /* Type tags are a debug aid only: release builds stay fast. */
 #if ASSERT_ENABLED
     ASSERT(type == 0 || slotmap_handle_type(h) == type);
 #else

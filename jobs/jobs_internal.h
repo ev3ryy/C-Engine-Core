@@ -10,7 +10,7 @@
 /* Pool internals shared by jobs.c, counter.c and parallel_for.c. Public users
    see jobs/jobs.h only; this header exists because the counter table, the
    worker loop and parallel_for all read the same structures, and the unity
-   build makes that sharing free (CLAUDE.md section 3). */
+   build makes that sharing free. */
 
 typedef struct JobDep {
     JobFn fn;
@@ -64,8 +64,8 @@ typedef struct JobPool {
 
     JobCounterSlot* counters;
     u32             counter_cap;
-    u32             counters_live; /* host side only */
-    u32             claim_hint;
+    u32             counters_live; /* atomic: number of claimed counters */
+    u32             claim_hint;    /* atomic: hint, ownership is the slot CAS */
 
     Allocator alloc;
 

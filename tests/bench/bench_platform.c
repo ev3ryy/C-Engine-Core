@@ -4,7 +4,7 @@
 #include "host/loop.h"
 #include "tests/bench/bench.h"
 
-/* M2 benchmarks (ROADMAP M2): TSC-vs-QPC read cost, and the loop's per-
+/* Benchmarks: TSC-vs-QPC read cost, and the loop's per-
    iteration overhead. The loop benchmark runs the pure step function, not the
    paced loop, so it measures the arithmetic the loop adds per frame. */
 
@@ -43,5 +43,5 @@ int main(void) {
     bench_report("loop_step per frame", bench_loop_step, (void*)&cfg, 1000000, 0.0);
 
     platform_shutdown();
-    return 0;
+    return bench_failed();
 }

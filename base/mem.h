@@ -28,8 +28,7 @@ static inline usize mem_align_down(usize v, usize a) {
 static inline u32 bits_msb(u64 x) { return 63u - (u32)__builtin_clzll(x); }
 static inline u32 bits_lsb(u64 x) { return (u32)__builtin_ctzll(x); }
 
-/* Type punning goes through memcpy, never through a reinterpret cast
-   (CLAUDE.md section 3, strict aliasing). */
+/* Type punning goes through memcpy, never through a reinterpret cast. */
 static inline u16 mem_read_u16(const void* p) { u16 v; memcpy(&v, p, sizeof v); return v; }
 static inline u32 mem_read_u32(const void* p) { u32 v; memcpy(&v, p, sizeof v); return v; }
 static inline u64 mem_read_u64(const void* p) { u64 v; memcpy(&v, p, sizeof v); return v; }

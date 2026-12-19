@@ -3,7 +3,7 @@
 #include "base/mem.h"
 #include "platform/platform.h"
 
-/* The input ring (ROADMAP M7): single producer, single consumer, no locks.
+/* The input ring: single producer, single consumer, no locks.
    The producer is the window/pump thread; the consumer is the engine thread's
    input phase. It is portable because both pieces of the pair are: only the
    window that feeds it is OS-specific.
@@ -19,8 +19,7 @@
 
 typedef struct InputRing {
     InputEvent buf[INPUT_RING_CAP];
-    /* Producer and consumer words never share a cache line (CLAUDE.md section
-       5, false sharing). */
+    /* Producer and consumer words never share a cache line. */
     _Alignas(CACHE_LINE) u32 write; /* atomic: producer only */
     _Alignas(CACHE_LINE) u32 read;  /* atomic: consumer only */
     /* Counters are touched by both sides in stats, so they are atomic adds. */

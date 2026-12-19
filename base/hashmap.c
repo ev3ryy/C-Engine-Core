@@ -22,9 +22,22 @@ b32 hashmap_eq_u64(const void* a, const void* b) {
     return x == y;
 }
 
+static usize hm_align_max(usize a) {
+    return a > _Alignof(max_align_t) ? a : _Alignof(max_align_t);
+}
+
+static b32 hm_mul(usize a, usize b, usize* out) {
+    if (b != 0 && a > (usize)-1 / b) return 0;
+    *out = a * b;
+    return 1;
+}
+
 static usize hashmap_cap_for(usize want) {
     usize cap = 8;
-    while (cap < want) cap <<= 1;
+    while (cap < want) {
+        if (cap > (usize)-1 / 2) return 0;
+        cap <<= 1;
+    }
     return cap;
 }
 
@@ -38,16 +51,39 @@ static usize hashmap_probe(const HashMapRaw* m, const void* key) {
     }
 }
 
-static void hashmap_rehash(HashMapRaw* m, usize new_cap) {
+static b32 hashmap_rehash(HashMapRaw* m, usize new_cap) {
+    usize key_bytes = 0;
+    usize val_bytes = 0;
+    if (new_cap == 0 || !hm_mul(new_cap, m->key_stride, &key_bytes) ||
+        !hm_mul(new_cap, m->val_stride, &val_bytes)) {
+        return 0;
+    }
+    const usize key_align = hm_align_max(m->key_align);
+    const usize val_align = hm_align_max(m->val_align);
+
+    u8* new_keys = (u8*)mem_alloc(m->alloc, key_bytes, key_align);
+    if (new_keys == NULL) return 0;
+    u8* new_vals = (u8*)mem_alloc(m->alloc, val_bytes, val_align);
+    if (new_vals == NULL) {
+        mem_free(m->alloc, new_keys, key_bytes, key_align);
+        return 0;
+    }
+    u8* new_state = (u8*)mem_alloc(m->alloc, new_cap, 1);
+    if (new_state == NULL) {
+        mem_free(m->alloc, new_vals, val_bytes, val_align);
+        mem_free(m->alloc, new_keys, key_bytes, key_align);
+        return 0;
+    }
+    mem_set(new_state, STATE_EMPTY, new_cap);
+
     u8* old_keys = m->keys;
     u8* old_vals = m->vals;
     u8* old_state = m->state;
     const usize old_cap = m->cap;
 
-    m->keys = (u8*)mem_alloc(m->alloc, new_cap * m->key_stride, _Alignof(max_align_t));
-    m->vals = (u8*)mem_alloc(m->alloc, new_cap * m->val_stride, _Alignof(max_align_t));
-    m->state = (u8*)mem_alloc(m->alloc, new_cap, 1);
-    mem_set(m->state, STATE_EMPTY, new_cap);
+    m->keys = new_keys;
+    m->vals = new_vals;
+    m->state = new_state;
     m->cap = new_cap;
     m->tombstones = 0;
 
@@ -61,41 +97,70 @@ static void hashmap_rehash(HashMapRaw* m, usize new_cap) {
         m->state[j] = STATE_USED;
     }
 
-    if (old_keys) mem_free(m->alloc, old_keys, old_cap * m->key_stride, _Alignof(max_align_t));
-    if (old_vals) mem_free(m->alloc, old_vals, old_cap * m->val_stride, _Alignof(max_align_t));
+    if (old_keys) mem_free(m->alloc, old_keys, old_cap * m->key_stride, key_align);
+    if (old_vals) mem_free(m->alloc, old_vals, old_cap * m->val_stride, val_align);
     if (old_state) mem_free(m->alloc, old_state, old_cap, 1);
+    return 1;
 }
 
-void hashmap_raw_init(HashMapRaw* m, Allocator* a, usize cap_hint,
-                      usize key_size, usize val_size, HashMapKeyOps ops) {
+b32 hashmap_raw_init(HashMapRaw* m, Allocator* a, usize cap_hint,
+                     usize key_size, usize val_size, usize key_align, usize val_align,
+                     HashMapKeyOps ops) {
     ASSERT(a != NULL);
     ASSERT(key_size != 0 && val_size != 0);
     ASSERT(ops.hash != NULL && ops.eq != NULL);
-    m->cap = hashmap_cap_for(cap_hint < 8 ? 8 : cap_hint);
-    m->len = 0;
-    m->tombstones = 0;
+    ASSERT(mem_is_pow2(key_align) && mem_is_pow2(val_align));
+
+    mem_zero(m, sizeof *m);
     m->key_size = key_size;
     m->val_size = val_size;
-    /* Round strides so each slot starts at least naturally aligned for the
-       allocator, keeping the memcpy path safe for any K and V. */
-    m->key_stride = mem_align_up(key_size, 8);
-    m->val_stride = mem_align_up(val_size, 8);
+    m->key_align = key_align;
+    m->val_align = val_align;
+    m->key_stride = mem_align_up(key_size, key_align > 8 ? key_align : 8);
+    m->val_stride = mem_align_up(val_size, val_align > 8 ? val_align : 8);
     m->alloc = a;
     m->ops = ops;
-    m->keys = (u8*)mem_alloc(a, m->cap * m->key_stride, _Alignof(max_align_t));
-    m->vals = (u8*)mem_alloc(a, m->cap * m->val_stride, _Alignof(max_align_t));
-    m->state = (u8*)mem_alloc(a, m->cap, 1);
-    mem_set(m->state, STATE_EMPTY, m->cap);
+    const usize cap = hashmap_cap_for(cap_hint < 8 ? 8 : cap_hint);
+    if (cap == 0) return 0;
+    usize key_bytes = 0;
+    usize val_bytes = 0;
+    if (!hm_mul(cap, m->key_stride, &key_bytes) || !hm_mul(cap, m->val_stride, &val_bytes)) {
+        return 0;
+    }
+    m->keys = (u8*)mem_alloc(a, key_bytes, hm_align_max(key_align));
+    if (m->keys == NULL) return 0;
+    m->vals = (u8*)mem_alloc(a, val_bytes, hm_align_max(val_align));
+    if (m->vals == NULL) {
+        mem_free(a, m->keys, key_bytes, hm_align_max(key_align));
+        m->keys = NULL;
+        return 0;
+    }
+    m->state = (u8*)mem_alloc(a, cap, 1);
+    if (m->state == NULL) {
+        mem_free(a, m->vals, val_bytes, hm_align_max(val_align));
+        mem_free(a, m->keys, key_bytes, hm_align_max(key_align));
+        m->keys = NULL;
+        m->vals = NULL;
+        return 0;
+    }
+    mem_set(m->state, STATE_EMPTY, cap);
+    m->cap = cap;
+    return 1;
 }
 
 void hashmap_raw_destroy(HashMapRaw* m) {
-    if (m->keys == NULL) return;
-    mem_free(m->alloc, m->keys, m->cap * m->key_stride, _Alignof(max_align_t));
-    mem_free(m->alloc, m->vals, m->cap * m->val_stride, _Alignof(max_align_t));
-    mem_free(m->alloc, m->state, m->cap, 1);
-    m->keys = NULL;
-    m->vals = NULL;
-    m->state = NULL;
+    if (m->keys != NULL) {
+        mem_free(m->alloc, m->keys, m->cap * m->key_stride, hm_align_max(m->key_align));
+        m->keys = NULL;
+    }
+    if (m->vals != NULL) {
+        mem_free(m->alloc, m->vals, m->cap * m->val_stride, hm_align_max(m->val_align));
+        m->vals = NULL;
+    }
+    if (m->state != NULL) {
+        mem_free(m->alloc, m->state, m->cap, 1);
+        m->state = NULL;
+    }
     m->cap = 0;
     m->len = 0;
     m->tombstones = 0;
@@ -104,8 +169,10 @@ void hashmap_raw_destroy(HashMapRaw* m) {
 void* hashmap_raw_put(HashMapRaw* m, const void* key, const void* val, b32* inserted) {
     ASSERT(m->cap != 0);
     /* Keep the load factor under 1/2 so probes stay short. */
-    if ((m->len + m->tombstones + 1) * 2 >= m->cap) {
-        hashmap_rehash(m, m->tombstones * 2 >= m->len ? m->cap : m->cap * 2);
+    if (m->len + m->tombstones + 1 >= m->cap / 2) {
+        usize new_cap = m->tombstones * 2 >= m->len ? m->cap : m->cap * 2;
+        if (new_cap < m->cap || !hashmap_rehash(m, new_cap)) return NULL;
+        /* Rehash may have shrunk or grown; re-probe below. */
     }
 
     usize i = (usize)m->ops.hash(key) & (m->cap - 1);

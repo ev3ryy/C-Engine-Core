@@ -7,7 +7,7 @@
 #include "host/loop.h"
 #include "tests/test.h"
 
-/* M7 test matrix (ROADMAP M7): input queue ordering and no loss with a
+/* Test matrix: input queue ordering and no loss with a
    synthetic pump, the command channel round-trip, a drag/resize not stalling
    the engine thread (the modal-loop reason for the design), and the headless
    tests staying unaffected by the window code.

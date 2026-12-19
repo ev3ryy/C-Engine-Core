@@ -5,9 +5,9 @@
 #include "base/assert.h"
 #include "base/mem.h"
 
-/* Debug guards, poison and leak reports (ROADMAP M1 step 8). Everything here
-   is compiled out in release: a guard costs a store per allocation, which is
-   not something a shipping build should pay on a hot path. */
+/* Debug guards, poison and leak reports. Everything here is compiled out in
+   release: a guard costs a store per allocation, which is not something a
+   shipping build should pay on a hot path. */
 
 #if !defined(NDEBUG)
 

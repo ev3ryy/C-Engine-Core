@@ -4,9 +4,9 @@
 #include "base/compiler.h"
 #include "platform/platform.h"
 
-/* CPU topology via GetLogicalProcessorInformationEx (ROADMAP M2 step 6):
+/* CPU topology via GetLogicalProcessorInformationEx:
    physical and logical counts, and the efficiency-class mask hybrid CPUs need
-   so background work can be kept off P-cores (ARCHITECTURE section 2). */
+   so background work can be kept off P-cores. */
 
 #define TOPO_MAX_CORES 256
 
@@ -26,7 +26,7 @@ static TopoState g_topo; /* filled once; CPU hot-plug is not a target */
 /* Walks the core records and records each core's efficiency class; the
    smallest class is the highest-performance core, so everything above it is an
    E-core. The mask covers logical CPUs 0..63 only; cores beyond the first
-   processor group stay unmarked, and job placement (M5) treats them as equal. */
+   processor group stay unmarked, and job placement treats them as equal. */
 static void topo_cores(const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX* buf, DWORD len) {
     CoreRec cores[TOPO_MAX_CORES];
     u32 n = 0;

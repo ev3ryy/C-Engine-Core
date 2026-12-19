@@ -6,7 +6,7 @@
 
 /* The host may use stdio (it is not the core's hot path, and a log sink is
    exactly where a direct write belongs). A fixed buffer keeps a log call
-   allocation-free so it works from a crash handler too (M9). */
+   allocation-free so it works from a crash handler too. */
 
 static LogSink g_sink;
 

@@ -4,10 +4,10 @@
 #include "base/compiler.h"
 #include "platform/platform.h"
 
-/* Time (ARCHITECTURE section 2): integer nanoseconds only. QPC is the
-   reference clock; TSC backs platform_ticks only when the CPU states it is
-   invariant, because a non-invariant TSC runs at different rates per core on
-   some hybrid parts. Detection, never a guess (ROADMAP M2 risks). */
+/* Time: integer nanoseconds only. QPC is the reference clock; TSC backs
+   platform_ticks only when the CPU states it is invariant, because a
+   non-invariant TSC runs at different rates per core on some hybrid parts.
+   Detection, never a guess. */
 
 typedef struct TimeState {
     u64 qpc_freq;
@@ -78,29 +78,24 @@ u64 platform_ticks(void) {
 }
 
 /* The high-resolution waitable timer when the OS grants it; Sleep(1) is the
-   coarse fallback. The loop's pacing spins the last ~200 us itself, so this
-   only has to be accurate to about a millisecond. */
+   coarse fallback. The timer is per call: a shared process timer lets one
+   thread's SetWaitableTimer reset another's wait. The loop's pacing spins the
+   last ~200 us itself, so this only has to be accurate to about a millisecond. */
 void platform_sleep_ns(u64 ns) {
-    static HANDLE timer;
-    static b32 timer_tried;
-
     if (ns == 0) {
         SwitchToThread();
         return;
     }
-    if (!timer_tried) {
-        timer_tried = 1;
-        timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                       TIMER_ALL_ACCESS);
-    }
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                          TIMER_ALL_ACCESS);
     if (timer != NULL) {
         LARGE_INTEGER due;
         due.QuadPart = -(LONGLONG)(ns / 100ull); /* negative: relative, 100 ns units */
         if (due.QuadPart == 0) due.QuadPart = -1;
-        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
-            WaitForSingleObject(timer, INFINITE);
-            return;
-        }
+        const b32 armed = SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE) != 0;
+        if (armed) WaitForSingleObject(timer, INFINITE);
+        CloseHandle(timer);
+        if (armed) return;
     }
     Sleep((DWORD)(ns < 1000000ull ? 1 : ns / 1000000ull));
 }

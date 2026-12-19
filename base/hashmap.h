@@ -8,8 +8,8 @@
 #include "base/types.h"
 
 /* Open addressing with linear probing and tombstones; keys and values are
-   stored byte-wise via memcpy, so no alignment or padding assumption is made
-   about K or V. The generated typed API is a thin wrapper over this core. */
+   stored byte-wise via memcpy with strides rounded to their alignment, so the
+   generated typed API returns properly aligned pointers for any K and V. */
 typedef struct HashMapKeyOps {
     u64 (*hash)(const void* key);
     b32 (*eq)(const void* a, const void* b);
@@ -26,14 +26,19 @@ typedef struct HashMapRaw {
     usize val_size;
     usize key_stride;
     usize val_stride;
+    usize key_align;
+    usize val_align;
     Allocator* alloc;
     HashMapKeyOps ops;
 } HashMapRaw;
 
-void hashmap_raw_init(HashMapRaw* m, Allocator* a, usize cap_hint,
-                      usize key_size, usize val_size, HashMapKeyOps ops);
+/* Returns 1 on success; on failure the map is left empty and destroyed. */
+b32 hashmap_raw_init(HashMapRaw* m, Allocator* a, usize cap_hint,
+                     usize key_size, usize val_size, usize key_align, usize val_align,
+                     HashMapKeyOps ops);
 void hashmap_raw_destroy(HashMapRaw* m);
-/* Returns the value slot and sets *inserted (1 new key, 0 overwritten). */
+/* Returns the value slot and sets *inserted (1 new key, 0 overwritten).
+   Returns NULL on OOM/overflow without modifying the map. */
 void* hashmap_raw_put(HashMapRaw* m, const void* key, const void* val, b32* inserted);
 void* hashmap_raw_get(HashMapRaw* m, const void* key);
 b32 hashmap_raw_remove(HashMapRaw* m, const void* key);
@@ -52,17 +57,22 @@ MAYBE_UNUSED static inline b32 hashmap_eq_str_key(const void* a, const void* b) 
     typedef struct Hm##Name { HashMapRaw raw; } Hm##Name;                          \
     typedef struct Hm##Name##_Iter { Hm##Name* m; usize i; } Hm##Name##_Iter;      \
                                                                                    \
-    MAYBE_UNUSED static inline void Hm##Name##_init(Hm##Name* m, Allocator* a, usize cap_hint) { \
+    MAYBE_UNUSED static inline b32 Hm##Name##_init(Hm##Name* m, Allocator* a, usize cap_hint) { \
         HashMapRaw raw;                                                            \
-        hashmap_raw_init(&raw, a, cap_hint, sizeof(K), sizeof(V), (KEY_OPS));      \
+        if (!hashmap_raw_init(&raw, a, cap_hint, sizeof(K), sizeof(V),            \
+                              _Alignof(K), _Alignof(V), (KEY_OPS))) {              \
+            m->raw = raw;                                                          \
+            return 0;                                                              \
+        }                                                                          \
         m->raw = raw;                                                              \
+        return 1;                                                                  \
     }                                                                              \
                                                                                    \
     MAYBE_UNUSED static inline void Hm##Name##_destroy(Hm##Name* m) { hashmap_raw_destroy(&m->raw); } \
                                                                                    \
     MAYBE_UNUSED static inline b32 Hm##Name##_put(Hm##Name* m, K key, V val) {                  \
         b32 inserted = 0;                                                          \
-        hashmap_raw_put(&m->raw, &key, &val, &inserted);                          \
+        if (hashmap_raw_put(&m->raw, &key, &val, &inserted) == NULL) return 0;     \
         return inserted;                                                           \
     }                                                                              \
                                                                                    \

@@ -2,8 +2,7 @@
 #include "base/types.h"
 #include "platform/platform.h"
 
-/* The headless backend has no window (CLAUDE.md section 2: Linux is headless
-   for TSan and CI only). Every window call fails cleanly; the input ring it
+/* The headless backend has no window. Every window call fails cleanly; the input ring it
    would feed is portable (platform/input.c) and still works through
    platform_input_push, which is what the tests drive. */
 

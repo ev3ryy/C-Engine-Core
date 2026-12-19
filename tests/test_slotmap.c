@@ -9,14 +9,14 @@
 #include "tests/test.h"
 #include "tests/test_alloc.h"
 
-/* M4 test matrix (ARCHITECTURE section 3, ROADMAP M4): fuzzing random
+/* Test matrix: fuzzing random
    insert/remove/get against a reference model, ABA, generation overflow
    retirement, hole-free iteration, deferred deletion visibility, and the SoA
    variant.
 
    Every fixture uses the counting test allocator and asserts at the end that
    it got every byte and every block back: a map that leaks would otherwise
-   only show up in M9's memory report. */
+   only show up in the memory report. */
 
 /* ---- the AoS instantiation both fuzz tests share ---- */
 
@@ -528,7 +528,39 @@ TEST(slotmap_bad_handles_rejected) {
     TEST_ASSERT_EQ(st.live_count, 0, "%llu");
 }
 
+TEST(slotmap_foreach_empty_safe) {
+    TestAllocStats st;
+    Allocator a;
+    test_alloc_init(&a, &st);
+    EntityMap m;
+    EntityMap_init(&m, &a);
+    usize n = 0;
+    SLOTMAP_FOREACH(EntityMap, &m, v) {
+        (void)v;
+        ++n;
+    }
+    TEST_ASSERT_EQ(n, 0, "%llu");
+
+    const Slot_EntityMap h = EntityMap_insert(&m, (Entity){ 7, 9 });
+    TEST_ASSERT(h.h != 0);
+    SLOTMAP_FOREACH(EntityMap, &m, v) {
+        TEST_ASSERT_EQ(v->id, 7, "%llu");
+        ++n;
+    }
+    TEST_ASSERT_EQ(n, 1, "%llu");
+    TEST_ASSERT(EntityMap_remove(&m, h));
+    n = 0;
+    SLOTMAP_FOREACH(EntityMap, &m, v) {
+        (void)v;
+        ++n;
+    }
+    TEST_ASSERT_EQ(n, 0, "%llu");
+    EntityMap_destroy(&m);
+    TEST_ASSERT_EQ(st.live_count, 0, "%llu");
+}
+
 void tests_register(TestList* l) {
+    TEST_ADD(l, slotmap_foreach_empty_safe);
     TEST_ADD(l, slotmap_fuzz_matches_reference_model);
     TEST_ADD(l, slotmap_aba_stale_handle_rejected);
     TEST_ADD(l, slotmap_generation_overflow_retires);

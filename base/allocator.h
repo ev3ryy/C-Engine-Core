@@ -5,7 +5,7 @@
 #include "base/types.h"
 
 /* The interface only: base containers take an Allocator* but base sits below
-   alloc, so the backends (arena, tlsf, pool...) live in alloc/ (ROADMAP 1.8).
+   alloc, so the backends (arena, tlsf, pool...) live in alloc/.
    A null ptr means allocate; new_size 0 means free. */
 typedef void* (*AllocFn)(void* ctx, void* ptr, usize old_size, usize new_size, usize align);
 

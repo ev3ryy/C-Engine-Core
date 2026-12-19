@@ -8,7 +8,7 @@
 
 /* pthreads wrapper mirroring win32/thread.c. The ThreadCtx travels through the
    trampoline argument; TLS only bridges external threads that call engine
-   entry points without one (CLAUDE.md section 5). Deliberately minimal: this
+   entry points without one. Deliberately minimal: this
    backend exists for TSan and CI, not as a second shipping platform. */
 
 struct Thread {

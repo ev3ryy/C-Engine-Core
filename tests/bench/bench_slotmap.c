@@ -4,7 +4,7 @@
 
 #include "tests/bench/bench.h"
 
-/* M4 benchmark (ROADMAP M4): slot map lookup against the ARCHITECTURE section
+/* Benchmark: slot map lookup against the performance section
    4 reference of 2-3 ns.
 
    The bench binary does not link tests/test_alloc.c (it is CRT-backed and only
@@ -62,5 +62,5 @@ int main(void) {
 
     BenchMap_destroy(&map);
     printf("alloc after destroy: %llu live blocks\n", (unsigned long long)(st.allocs > st.frees ? st.allocs - st.frees : 0));
-    return 0;
+    return bench_failed();
 }

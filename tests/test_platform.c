@@ -1,5 +1,9 @@
 #include "platform/platform.h"
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 #include "base/allocator.h"
 #include "base/mem.h"
 #include "base/str.h"
@@ -7,7 +11,7 @@
 #include "host/loop.h"
 #include "tests/test.h"
 
-/* M2 test matrix (ROADMAP M2): time monotonicity and calibration tolerance,
+/* Test matrix: time monotonicity and calibration tolerance,
    vm reserve/commit/decommit accounting, wait/wake across threads with no lost
    wakeup, fs round-trip over a >260 char UTF-8 path, loop step-limit and clamp
    against a fake clock, topology sanity. */
@@ -144,7 +148,8 @@ TEST(wait_timeout_returns) {
     const u64 t0 = platform_time_ns();
     platform_wait(&v, v, 5); /* nothing will wake it: must time out */
     const u64 t1 = platform_time_ns();
-    TEST_ASSERT_MSG(t1 > t0, "a timed wait returned without elapsing");
+    /* A real 5 ms wait must actually elapse; an immediate return is wrong. */
+    TEST_ASSERT_MSG(t1 - t0 >= 1000000ull, "a 5 ms timed wait returned immediately");
     TEST_ASSERT(v == 7);
 }
 
@@ -289,7 +294,7 @@ TEST(config_defaults_and_parse) {
     TEST_ASSERT_EQ(cfg.loop.max_steps, 9, "%llu");
     TEST_ASSERT_EQ(cfg.loop.max_dt_ns, 100000000, "%llu");
 
-    /* M7: window pieces are off by default and parse independently of the
+    /* window pieces are off by default and parse independently of the
        timing knobs (a headless CI run must never inherit a window). */
     TEST_ASSERT(cfg.open_window == 0);
     char* win[] = { (char*)"engine", (char*)"--window", (char*)"--width=640",
@@ -304,14 +309,21 @@ TEST(config_defaults_and_parse) {
 TEST(config_rejects_bad_values) {
     HostConfig cfg = host_config_default();
     const char* err = NULL;
-    char* bad_step[] = { (char*)"engine", (char*)"--step-ns=0" };
-    TEST_ASSERT(!host_config_parse(&cfg, 2, bad_step, &err));
-    char* bogus[] = { (char*)"engine", (char*)"--nonsense=1" };
-    TEST_ASSERT(!host_config_parse(&cfg, 2, bogus, &err));
-    char* zero_w[] = { (char*)"engine", (char*)"--width=0" };
-    TEST_ASSERT(!host_config_parse(&cfg, 2, zero_w, &err));
-    char* zero_h[] = { (char*)"engine", (char*)"--height=0" };
-    TEST_ASSERT(!host_config_parse(&cfg, 2, zero_h, &err));
+    const char* bad_sets[][2] = {
+        { "--step-ns=0", NULL },
+        { "--nonsense=1", NULL },
+        { "--width=0", NULL },
+        { "--height=0", NULL },
+        { "--frames=-1", NULL },
+        { "--frames=4294967296", NULL },
+        { "--width=4294967297", NULL },
+        { "--max-steps=4294967296", NULL },
+        { "--step-ns=99999999999999999999", NULL },
+    };
+    for (usize i = 0; i < ARRAY_COUNT(bad_sets); ++i) {
+        char* argv[] = { (char*)"engine", (char*)bad_sets[i][0] };
+        TEST_ASSERT_MSG(!host_config_parse(&cfg, 2, argv, &err), bad_sets[i][0]);
+    }
 }
 
 /* ---- topology ---- */
@@ -321,9 +333,13 @@ TEST(topology_is_sane) {
     TEST_ASSERT(cpu.logical >= 1);
     TEST_ASSERT(cpu.physical >= 1);
     TEST_ASSERT(cpu.physical <= cpu.logical);
-    /* On a hybrid part at least one logical CPU is tagged; on a uniform one the
-       mask is empty. Both are valid, so only the bound is checked. */
-    TEST_ASSERT(cpu.logical <= 64 || cpu.efficiency_mask != 0 || cpu.logical > 64);
+    /* The efficiency mask must only name logical CPUs that exist. */
+    if (cpu.logical >= 64) {
+        TEST_ASSERT(1);
+    } else {
+        const u64 valid = ((u64)1 << cpu.logical) - 1;
+        TEST_ASSERT_EQ(cpu.efficiency_mask & ~valid, 0, "%llu");
+    }
 }
 
 /* ---- ThreadCtx ---- */
@@ -358,6 +374,87 @@ TEST(thread_ctx_init_and_install) {
     thread_ctx_destroy(&ctx);
 }
 
+/* ---- crash handler ---- */
+
+#if defined(_WIN32)
+#if defined(__has_feature)
+#if __has_feature(undefined_behavior_sanitizer) && !__has_feature(address_sanitizer)
+#define TEST_CRASH_RAISE 1
+#endif
+#endif
+
+static void crash_test_hook(Str path, void* user) {
+    (void)user;
+    const Str marker = STR_LIT("platform crash hook ran\n");
+    Span data;
+    data.ptr = (void*)marker.ptr;
+    data.len = marker.len;
+    (void)platform_fs_write_all(path, data);
+}
+
+/* Reachable only through --crash: the child installs the handler and takes a
+   deliberate access violation. The parent checks both files the filter wrote. */
+TEST(crash_handler_dump_body) {
+    platform_crash_install((Str)STR_LIT("build/crash_test"));
+    platform_crash_set_dump_hook(crash_test_hook, NULL);
+#if defined(TEST_CRASH_RAISE)
+    /* The UBSan-only build instruments the null store itself (null check before
+       the access). Raise the same access-violation exception so the unhandled
+       filter receives it; the ASan+UBSan test build takes the real null store
+       below with ASan's SEGV handler turned off for the child only. */
+    RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, NULL);
+#else
+    volatile u32* bad = NULL;
+    *bad = 1;
+#endif
+    TEST_ASSERT(0);
+}
+
+TEST(crash_handler_produces_dump_in_child) {
+#if defined(TEST_CRASH_RAISE)
+    /* The UBSan-only build pulls the ASan dynamic runtime in without the ASan
+       instrumentation that reads ASAN_OPTIONS; its exception handler wins over
+       SetUnhandledExceptionFilter. The ASan+UBSan `test` build and the plain
+       debug build run the real check; this configuration is compile-only. */
+    printf("      (skipped: UBSan-only runtime owns exceptions)\n");
+    return;
+#else
+    TEST_ASSERT(platform_fs_mkdir((Str)STR_LIT("build/crash_test")));
+    (void)platform_fs_delete((Str)STR_LIT("build/crash_test/" PLATFORM_CRASH_DUMP_FILE));
+    (void)platform_fs_delete((Str)STR_LIT("build/crash_test/" PLATFORM_CRASH_TEXT_FILE));
+
+    /* ASan's own access-violation handler would swallow the AV before the
+       platform filter sees it; only the child turns it off, its instrumentation
+       still runs. */
+    TEST_ASSERT(test_child_expect_abort_env("crash_handler_dump_body", "ASAN_OPTIONS",
+                                             "handle_segv=0"));
+
+    AllocVmStats vst;
+    Allocator a = alloc_vm_create(&vst);
+    Span dmp;
+    TEST_ASSERT(platform_fs_read_all(
+        (Str)STR_LIT("build/crash_test/" PLATFORM_CRASH_DUMP_FILE), &a, &dmp));
+    TEST_ASSERT(dmp.len > 4);
+    TEST_ASSERT_EQ(memcmp(dmp.ptr, "MDMP", 4), 0, "%lld");
+    mem_free(&a, dmp.ptr, dmp.len + 1, 16);
+
+    Span txt;
+    TEST_ASSERT(platform_fs_read_all(
+        (Str)STR_LIT("build/crash_test/" PLATFORM_CRASH_TEXT_FILE), &a, &txt));
+    TEST_ASSERT(txt.len >= 24);
+    TEST_ASSERT_EQ(memcmp(txt.ptr, "platform crash hook ran\n", 24), 0, "%lld");
+    mem_free(&a, txt.ptr, txt.len + 1, 16);
+    TEST_ASSERT(alloc_vm_report(&a));
+#endif
+}
+#else
+TEST(crash_handler_install_is_inert_headless) {
+    platform_crash_install((Str)STR_LIT("build/crash_test"));
+    platform_crash_set_dump_hook(NULL, NULL);
+    platform_crash_uninstall();
+}
+#endif
+
 void tests_register(TestList* l) {
     TEST_ADD(l, time_is_monotonic);
     TEST_ADD(l, time_advances_after_sleep);
@@ -376,4 +473,10 @@ void tests_register(TestList* l) {
     TEST_ADD(l, config_rejects_bad_values);
     TEST_ADD(l, topology_is_sane);
     TEST_ADD(l, thread_ctx_init_and_install);
+#if defined(_WIN32)
+    TEST_ADD_CRASH(l, crash_handler_dump_body);
+    TEST_ADD(l, crash_handler_produces_dump_in_child);
+#else
+    TEST_ADD(l, crash_handler_install_is_inert_headless);
+#endif
 }

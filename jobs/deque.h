@@ -10,7 +10,7 @@
 /* Chase-Lev work-stealing deque (Chase and Lev, "Dynamic Circular Work-
    Stealing Deque", SPAA 2005), with the memory orders from Le et al.,
    "Correct and Efficient Work-Stealing for Weak Memory Models", PPoPP 2013.
-   CLAUDE.md section 5: deviations from the published algorithm are forbidden
+   the coding contract: deviations from the published algorithm are forbidden
    without justification, so every atomic below names its order and the paper's
    role for it.
 
@@ -21,11 +21,11 @@
    stores bottom = -1 before deciding it is empty, and a thief that reads that
    -1 as unsigned reads UINT64_MAX, concludes the deque is full of work, and
    steals a slot that was never written. That failure is not hypothetical — it
-   is what the M5 producer stress caught. Both sides therefore compare signed
+   is what the producer stress caught. Both sides therefore compare signed
    indices, and the counters wrap as two's complement (a u64 counter narrowed
    to i64), which the algorithm tolerates because all tests take differences.
 
-   Fixed capacity, no growth (ARCHITECTURE section 2): a push on a full deque
+   Fixed capacity, no growth: a push on a full deque
    fails and the caller runs the job inline. One slot of the ring is slack
    (`b - t > cap - 2`), which is what lets a thief that read a stale top fall
    back safely. */

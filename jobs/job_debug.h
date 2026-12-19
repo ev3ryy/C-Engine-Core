@@ -5,8 +5,7 @@
 #include "base/types.h"
 #include "platform/thread.h"
 
-/* The M5 invariants that only debug builds can afford to check (CLAUDE.md
-   section 5, ROADMAP M5 step 7):
+/* The job invariants that only debug builds can afford to check:
 
    - a job never waits inside itself; waiting is for external threads only;
    - a job runs with the ThreadCtx of the thread that took it, so nesting is

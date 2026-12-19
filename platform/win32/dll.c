@@ -32,10 +32,21 @@ Module* platform_dll_load(Str path_utf8) {
     const DWORD m = GetFullPathNameW(w, (DWORD)ARRAY_COUNT(full), full, NULL);
     if (m == 0 || m >= ARRAY_COUNT(full)) return NULL;
 
+    /* Use the extended form so the DLL layer accepts the same long paths as
+       the filesystem layer, independent of the process long-path policy. */
+    wchar_t ext[32768];
+    if ((usize)m + 4 >= ARRAY_COUNT(ext)) return NULL;
+    ext[0] = L'\\';
+    ext[1] = L'\\';
+    ext[2] = L'?';
+    ext[3] = L'\\';
+    mem_copy(ext + 4, full, (usize)m * sizeof(wchar_t));
+    ext[(usize)m + 4] = L'\0';
+
     /* LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR keeps the plugin's own dependencies
        resolvable while refusing the current directory. */
-    HMODULE mod = LoadLibraryExW(full, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
-                                                    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    HMODULE mod = LoadLibraryExW(ext, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                                  LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (mod == NULL) return NULL;
 
     Module* out = (Module*)HeapAlloc(GetProcessHeap(), 0, sizeof *out);

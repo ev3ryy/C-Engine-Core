@@ -49,5 +49,5 @@ int main(void) {
     Keys k = { keys, N };
     bench_report("hashmap get (u64 key)", bench_hashmap_get, &k, 1000000, 0.0);
     free(keys);
-    return 0;
+    return bench_failed();
 }

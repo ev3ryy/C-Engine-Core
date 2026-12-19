@@ -1,4 +1,4 @@
-/* build.c — custom build in the nob.h style (CLAUDE.md section 3).
+/* build.c — custom build in the nob.h style.
 
    Bootstrap once:  clang build.c -o build.exe      (Windows)
                     clang build.c -o build          (Linux)
@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -32,8 +33,8 @@
 extern char** environ;
 #endif
 
-/* build.c is tooling, outside the core budget; the "no CRT allocation in the
-   core" rule of CLAUDE.md section 5 does not constrain stdio here. */
+/* build.c is tooling, outside the core budget; the core's "no CRT allocation"
+   rule does not constrain stdio here. */
 
 typedef int32_t b32;
 
@@ -307,7 +308,7 @@ static void path_join(char* out, size_t cap, const char* dir, const char* name) 
 }
 #endif
 
-/* ---- toolchain discovery (ROADMAP 1.1: clang is usually not on PATH) ---- */
+/* ---- toolchain discovery ---- */
 
 static b32 probe_clang(const char* candidate) {
     if (!file_exists(candidate) && strchr(candidate, '\\') != NULL) return 0;
@@ -437,7 +438,7 @@ static const Config* find_config(const char* name) {
 }
 
 static void add_common_flags(const Config* cfg) {
-    /* CLAUDE.md section 3 "Flags (do not weaken)": never add -Wno-* here. */
+    /* "Flags (do not weaken)": never add -Wno-* here. */
     static const char* const strict[] = {
         "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Wshadow",
         "-Wvla", "-Wstrict-prototypes", "-Wmissing-prototypes", "-march=x86-64-v2",
@@ -506,7 +507,7 @@ static void place_sanitizer_runtime(const char* dir) {
 }
 #endif
 
-/* ---- dependency tracking (-MMD output, ROADMAP 1.2) ---- */
+/* ---- dependency tracking ---- */
 
 /* Reads a -MMD file and reports whether any prerequisite is newer than obj.
    Multi-line output is handled: every line except the first is a continuation
@@ -585,9 +586,9 @@ static void link_exe(const Config* cfg, const char* const* objs, size_t obj_coun
 #if defined(_WIN32)
     arg_add("-fuse-ld=lld");
     arg_add("-Wl,/nodefaultlib:libcmt");
-    arg_add("-Wl,/defaultlib:msvcrt"); /* dynamic UCRT: /MD (CLAUDE.md section 2) */
+    arg_add("-Wl,/defaultlib:msvcrt"); /* dynamic UCRT: /MD */
     /* WaitOnAddress/WakeByAddress live in the synchronization api-set, one of
-       the three allowed import libs (CLAUDE.md section 2). */
+       the three allowed import libs. */
     arg_add("-Wl,/defaultlib:synchronization");
 #endif
     add_sanitizer_flags(cfg, 1);
@@ -595,10 +596,10 @@ static void link_exe(const Config* cfg, const char* const* objs, size_t obj_coun
     arg_add("-pthread");
     arg_add("-ldl");
 #else
-    /* M7: the window layer needs user32 (CreateWindowEx, Raw Input, the
+    /* the window layer needs user32 (CreateWindowEx, Raw Input, the
        message pump); it joins the allowed import list beside kernel32 and the
-       synchronization api-set (CLAUDE.md section 2). The manifest is embedded
-       for per-monitor DPI v2, UTF-8 ANSI and long paths (ROADMAP M7 step 8);
+       synchronization api-set. The manifest is embedded
+       for per-monitor DPI v2, UTF-8 ANSI and long paths;
        /MANIFEST:EMBED must precede /MANIFESTINPUT or lld refuses. */
     arg_add("-Wl,/defaultlib:user32");
     arg_add("-Wl,/MANIFEST:EMBED");
@@ -659,10 +660,18 @@ static void build_binary(const Config* cfg, const char* exe_name,
 #endif
 }
 
-/* A plugin is its own unity TU built into a DLL (CLAUDE.md section 3). It does
-   not link the core: everything arrives through EngineAPI. The unique PDB name
-   and the lock file are M8's answer to a reload racing a rebuild (ROADMAP 1.2);
-   the copy-under-a-unique-name step in the registry is the other half. */
+/* A plugin is its own unity TU built into a DLL. It does not link the core:
+   everything arrives through EngineAPI. Each Windows build gets a unique PDB
+   name so a debugger holding an older copy's symbols does not block or lose
+   them; the registry loads a unique copy of the DLL for the same reason. */
+static uint64_t build_unique_tag(void) {
+#if defined(_WIN32)
+    return (uint64_t)time(NULL) * 1000003ull ^ (uint64_t)GetCurrentProcessId();
+#else
+    return (uint64_t)time(NULL) * 1000003ull ^ (uint64_t)getpid();
+#endif
+}
+
 static void build_plugin_dll_ex(const Config* cfg, const char* name, const char* src,
                                 const char* out_dir, const char* define) {
     char dir[512];
@@ -702,7 +711,8 @@ static void build_plugin_dll_ex(const Config* cfg, const char* name, const char*
     arg_add("-Wl,/defaultlib:user32");
     /* Unique PDB per build: a reload of a module whose PDB is locked by the
        compiler is the failure this prevents. */
-    arg_addf("-Wl,/PDB:%s" SEP "plugin_%s.pdb", dir, name);
+    arg_addf("-Wl,/PDB:%s" SEP "plugin_%s_%llu.pdb", dir, name,
+             (unsigned long long)build_unique_tag());
 #endif
     add_sanitizer_flags(cfg, 1);
     arg_add(obj);
@@ -723,7 +733,7 @@ static void build_plugin_dll(const Config* cfg, const char* name, const char* sr
     build_plugin_dll_ex(cfg, name, src, out_dir, NULL);
 }
 
-/* One binary per module group (ROADMAP 1.3): each is the unity TU plus the
+/* One binary per module group: each is the unity TU plus the
    harness plus only the modules that group needs. */
 static void build_tests(const Config* cfg) {
     static const char* const base_sources[] = {
@@ -762,8 +772,7 @@ static void build_tests(const Config* cfg) {
     build_binary(cfg, "test_core", core_sources, core_names,
                  sizeof core_sources / sizeof core_sources[0]);
 
-    /* M4: the slot map is a separate core module group (one binary per module
-       group, ROADMAP 1.3). */
+    /* the slot map is a separate core module group. */
     static const char* const slotmap_sources[] = {
         "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_slotmap.c",
     };
@@ -773,7 +782,7 @@ static void build_tests(const Config* cfg) {
     build_binary(cfg, "test_slotmap", slotmap_sources, slotmap_names,
                  sizeof slotmap_sources / sizeof slotmap_sources[0]);
 
-    /* M5: jobs are their own module group (the stress suite is the slow one). */
+    /* jobs are their own module group (the stress suite is the slow one). */
     static const char* const jobs_sources[] = {
         "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_jobs.c",
     };
@@ -783,7 +792,7 @@ static void build_tests(const Config* cfg) {
     build_binary(cfg, "test_jobs", jobs_sources, jobs_names,
                  sizeof jobs_sources / sizeof jobs_sources[0]);
 
-    /* M6: the event bus is its own group (it is thread-adjacent, so it also
+    /* the event bus is its own group (it is thread-adjacent, so it also
        joins the TSan list). */
     static const char* const events_sources[] = {
         "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_events.c",
@@ -794,7 +803,7 @@ static void build_tests(const Config* cfg) {
     build_binary(cfg, "test_events", events_sources, events_names,
                  sizeof events_sources / sizeof events_sources[0]);
 
-    /* M7: the window and input-ring group. The window tests open a real
+    /* the window and input-ring group. The window tests open a real
        window on the binary's main thread. */
     static const char* const window_sources[] = {
         "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_window.c",
@@ -805,7 +814,7 @@ static void build_tests(const Config* cfg) {
     build_binary(cfg, "test_window", window_sources, window_names,
                  sizeof window_sources / sizeof window_sources[0]);
 
-    /* M8: the plugin group. The demo plugin is built as a DLL first, because
+    /* the plugin group. The demo plugin is built as a DLL first, because
        the reload tests load it from disk; the test binary then runs against
        that file. */
     char pdir[512];
@@ -814,11 +823,15 @@ static void build_tests(const Config* cfg) {
     /* The v1 variant is the migration test's "old plugin": a real older DLL
        built from the same source, so the reload runs a real migrate. */
     build_plugin_dll_ex(cfg, "demo_v1", "plugins/demo/demo.c", pdir, "-DDEMO_VERSION=1");
+    /* The rollback test's failing on_reload variant. */
+    build_plugin_dll_ex(cfg, "demo_badreload", "plugins/demo/demo.c", pdir,
+                        "-DDEMO_RELOAD_FAIL=1");
     static const char* const plugin_sources[] = {
         "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_plugin.c",
+        "tests/test_demo_static.c",
     };
     static const char* const plugin_names[] = {
-        "engine_unity", "test_main", "test_alloc", "test_plugin",
+        "engine_unity", "test_main", "test_alloc", "test_plugin", "test_demo_static",
     };
     build_binary(cfg, "test_plugin", plugin_sources, plugin_names,
                  sizeof plugin_sources / sizeof plugin_sources[0]);
@@ -831,7 +844,7 @@ static void build_host(const Config* cfg) {
                  sizeof host_sources / sizeof host_sources[0]);
 }
 
-/* --plugins-static (M8): the demo plugin's desc is linked into the exe, so the
+/* --plugins-static: the demo plugin's desc is linked into the exe, so the
    release build runs it without hot reload. The same source compiles with
    -DPLUGIN_STATIC, which makes its export macro inert and gives the host a
    plain `plugin_get_desc` to call. */
@@ -840,11 +853,14 @@ static void build_host_static(const Config* cfg) {
     snprintf(dir, sizeof dir, BUILD_DIR SEP "%s", cfg->name);
     mkdir_p(dir);
 
+    /* The static host compiles its own unity object with HOST_PLUGINS_STATIC:
+       plugin/plugin.c then leaves the DLL load/reload code out entirely, so a
+       release binary has no hot reload path to reach. */
     char objs[3][512];
-    snprintf(objs[0], sizeof objs[0], "%s" SEP "engine_unity.obj", dir);
-    snprintf(objs[1], sizeof objs[1], "%s" SEP "host_main.obj", dir);
+    snprintf(objs[0], sizeof objs[0], "%s" SEP "engine_unity_static.obj", dir);
+    snprintf(objs[1], sizeof objs[1], "%s" SEP "host_main_static.obj", dir);
     snprintf(objs[2], sizeof objs[2], "%s" SEP "plugin_demo_static.obj", dir);
-    compile_unit(cfg, "engine_unity.c", objs[0]);
+    compile_unit_ex(cfg, "engine_unity.c", objs[0], "-DHOST_PLUGINS_STATIC");
     compile_unit_ex(cfg, "host/main.c", objs[1], "-DHOST_PLUGINS_STATIC");
     compile_unit_ex(cfg, "plugins/demo/demo.c", objs[2], "-DPLUGIN_STATIC");
 
@@ -915,7 +931,7 @@ int main(int argc, char** argv) {
     }
 
 #if defined(_WIN32)
-    if (do_tsan) die("tsan is Linux-only; run 'build tsan' inside WSL (CLAUDE.md section 3)");
+    if (do_tsan) die("tsan is Linux-only; run 'build tsan' inside WSL");
 #endif
 
     find_toolchain();
@@ -960,7 +976,7 @@ int main(int argc, char** argv) {
 
         /* Profiling is compiled off in release (it costs two clock reads per
            zone), so the profiler benchmark needs a config that records.
-           ROADMAP M3's threshold is about the enabled path, not the stub. */
+           the performance reference is about the enabled path, not the stub. */
         Config bench_prof = *release;
         bench_prof.name = "release-prof";
         bench_prof.prof = 1;
@@ -976,7 +992,7 @@ int main(int argc, char** argv) {
         run_exe(release, "bench_platform");
         run_exe(&bench_prof, "bench_core");
 
-        /* M4: the slot map is not thread-adjacent and needs no recording, so
+        /* the slot map is not thread-adjacent and needs no recording, so
            it benchmarks in the release config. */
         static const char* const slotmap_sources[] = {
             "engine_unity.c", "tests/test_alloc.c", "tests/bench/bench_slotmap.c",
@@ -988,7 +1004,7 @@ int main(int argc, char** argv) {
                      sizeof slotmap_sources / sizeof slotmap_sources[0]);
         run_exe(release, "bench_slotmap");
 
-        /* M5: jobs need the platform threads the release config already has,
+        /* jobs need the platform threads the release config already has,
            and no profiling, so they run in the plain release config. */
         static const char* const jobs_sources[] = {
             "engine_unity.c", "tests/bench/bench_jobs.c",
@@ -998,7 +1014,7 @@ int main(int argc, char** argv) {
                      sizeof jobs_sources / sizeof jobs_sources[0]);
         run_exe(release, "bench_jobs");
 
-        /* M6: the event bus has no threshold; the run is for the record. */
+        /* the event bus has no threshold; the run is for the record. */
         static const char* const events_sources[] = {
             "engine_unity.c", "tests/bench/bench_events.c",
         };
@@ -1007,8 +1023,8 @@ int main(int argc, char** argv) {
                      sizeof events_sources / sizeof events_sources[0]);
         run_exe(release, "bench_events");
 
-        /* M7: input drain cost per frame, and loop pacing with a visible
-           window (ROADMAP M7 benchmarks). */
+        /* input drain cost per frame, and loop pacing with a visible
+           window. */
         static const char* const window_sources[] = {
             "engine_unity.c", "tests/test_alloc.c", "tests/bench/bench_window.c",
         };
@@ -1017,8 +1033,7 @@ int main(int argc, char** argv) {
                      sizeof window_sources / sizeof window_sources[0]);
         run_exe(release, "bench_window");
 
-        /* M8: the reload path's cost without a compilation (ROADMAP M8
-           benchmark: < ~100-200 ms). The demo DLL is built first. */
+        /* the reload path's cost without a compilation. The demo DLL is built first. */
         char pdir[512];
         plugin_dir(release, pdir, sizeof pdir);
         build_plugin_dll(release, "demo", "plugins/demo/demo.c", pdir);
@@ -1031,6 +1046,20 @@ int main(int argc, char** argv) {
         build_binary(release, "bench_plugin", plugin_sources, plugin_names,
                      sizeof plugin_sources / sizeof plugin_sources[0]);
         run_exe(release, "bench_plugin");
+
+        /* release exe size and initial committed memory. The static
+           release host is built here so the benchmark never measures a stale
+           or missing binary. */
+        build_host_static(release);
+        static const char* const release_sources[] = {
+            "engine_unity.c", "tests/test_demo_static.c", "tests/bench/bench_release.c",
+        };
+        static const char* const release_names[] = {
+            "engine_unity", "test_demo_static", "bench_release",
+        };
+        build_binary(release, "bench_release", release_sources, release_names,
+                     sizeof release_sources / sizeof release_sources[0]);
+        run_exe(release, "bench_release");
         return 0;
     }
 
@@ -1053,7 +1082,7 @@ int main(int argc, char** argv) {
     if (do_tsan) {
         /* The suites that touch threads: platform (wait/wake), core (the
            profiler's concurrent writers), jobs and events (worker rings, one
-           writer per thread, one drainer). M8 appends its own (ROADMAP 1.5).
+           writer per thread, one drainer), and the plugin group.
            Only those are built: TSan makes every binary slower and one suite
            does not need another's binaries. */
         const Config* cfg = find_config("tsan");
@@ -1075,8 +1104,7 @@ int main(int argc, char** argv) {
         build_binary(cfg, "test_core", core_sources, core_names,
                      sizeof core_sources / sizeof core_sources[0]);
 
-        /* M5: the job system's stress suite is the reason this command exists
-           (CLAUDE.md §3: TSan is not available on Windows). */
+        /* the job system's stress suite is the reason this command exists. */
         static const char* const jobs_sources[] = {
             "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_jobs.c",
         };
@@ -1086,7 +1114,7 @@ int main(int argc, char** argv) {
         build_binary(cfg, "test_jobs", jobs_sources, jobs_names,
                      sizeof jobs_sources / sizeof jobs_sources[0]);
 
-        /* M6: the event bus's rings are written by worker threads and drained
+        /* the event bus's rings are written by worker threads and drained
            by the frame thread, exactly the pair TSan is for. */
         static const char* const events_sources[] = {
             "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_events.c",
@@ -1097,7 +1125,7 @@ int main(int argc, char** argv) {
         build_binary(cfg, "test_events", events_sources, events_names,
                      sizeof events_sources / sizeof events_sources[0]);
 
-        /* M7: the input ring is SPSC across the pump and engine threads, the
+        /* the input ring is SPSC across the pump and engine threads, the
            pair TSan is for. */
         static const char* const window_sources[] = {
             "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_window.c",
@@ -1108,17 +1136,20 @@ int main(int argc, char** argv) {
         build_binary(cfg, "test_window", window_sources, window_names,
                      sizeof window_sources / sizeof window_sources[0]);
 
-        /* M8: the reload path copies a DLL while another thread may be reading
+        /* the reload path copies a DLL while another thread may be reading
            it, and the plugin group loads modules; it joins the TSan list. */
         char pdir[512];
         plugin_dir(cfg, pdir, sizeof pdir);
         build_plugin_dll(cfg, "demo", "plugins/demo/demo.c", pdir);
         build_plugin_dll_ex(cfg, "demo_v1", "plugins/demo/demo.c", pdir, "-DDEMO_VERSION=1");
+        build_plugin_dll_ex(cfg, "demo_badreload", "plugins/demo/demo.c", pdir,
+                            "-DDEMO_RELOAD_FAIL=1");
         static const char* const plugin_sources[] = {
             "engine_unity.c", "tests/test_main.c", "tests/test_alloc.c", "tests/test_plugin.c",
+            "tests/test_demo_static.c",
         };
         static const char* const plugin_names[] = {
-            "engine_unity", "test_main", "test_alloc", "test_plugin",
+            "engine_unity", "test_main", "test_alloc", "test_plugin", "test_demo_static",
         };
         build_binary(cfg, "test_plugin", plugin_sources, plugin_names,
                      sizeof plugin_sources / sizeof plugin_sources[0]);
@@ -1138,11 +1169,12 @@ int main(int argc, char** argv) {
     }
 
     /* Every config builds the host executable and the test binaries, so each
-       one is compiled under the full flag set (M0/M2 exit gates). Only `test`
-       runs them. --plugins-static links the demo plugin into the exe instead
-       of loading it (M8). */
+       one is compiled under the full flag set. Only `test`
+       runs them. Dev configs load the demo DLL with hot reload; release links
+       it statically by default, and --plugins-static forces the same for any config. */
     const Config* cfg = find_config(config_name);
-    if (plugins_static) {
+    const b32 static_host = plugins_static || !cfg->asserts;
+    if (static_host) {
         build_host_static(cfg);
     } else {
         build_host(cfg);

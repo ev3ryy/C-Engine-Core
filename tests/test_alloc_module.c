@@ -6,7 +6,7 @@
 #include "base/rng.h"
 #include "tests/test.h"
 
-/* M1 test matrix (ARCHITECTURE section 3, ROADMAP M1): bounds on the last
+/* Test matrix: bounds on the last
    writable byte, an alignment matrix across every backend, poison and guard
    detection validated through a deliberate fault in a child process,
    reset/mark nesting, pool exhaustion, TLSF fragmentation against a
@@ -371,9 +371,10 @@ TEST(alloc_vm_roundtrip_and_report) {
     TEST_ASSERT(alloc_vm_report(&a));
     void* q = mem_alloc(&a, 1, 1);
     TEST_ASSERT(q != NULL);
+    ((u8*)q)[0] = 0x5A;
     void* r = mem_realloc(&a, q, 1, 5000, 8);
     TEST_ASSERT(r != NULL);
-    TEST_ASSERT_EQ(((u8*)r)[0], 0, "%llu");
+    TEST_ASSERT_EQ(((u8*)r)[0], 0x5A, "%llu");
     mem_free(&a, r, 5000, 8);
     TEST_ASSERT(alloc_vm_report(&a));
 }

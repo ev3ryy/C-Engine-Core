@@ -6,7 +6,7 @@
 
 /* Threads. The ThreadCtx travels explicitly to the start function; TLS only
    bridges external threads that call engine entry points without a context
-   argument, which is the one use CLAUDE.md section 5 allows in platform/. */
+   argument, which is the one use the coding contract allows in platform/. */
 
 struct Thread {
     HANDLE handle;
@@ -38,7 +38,7 @@ Thread* platform_thread_create(ThreadFn fn, void* arg, const char* name, ThreadC
         return NULL;
     }
     if (name != NULL && name[0] != '\0') {
-        /* UTF-8 to UTF-16 at the platform boundary only (CLAUDE.md section 5).
+        /* UTF-8 to UTF-16 at the platform boundary only.
            The name is display-only, so failure to set it is not an error. */
         wchar_t w[64];
         const int n = MultiByteToWideChar(CP_UTF8, 0, name, -1, w, (int)ARRAY_COUNT(w));

@@ -9,7 +9,7 @@
 #define ASSERT_ENABLED 1
 #endif
 
-/* ASSERT is dev-only; VERIFY and PANIC always fire (CLAUDE.md section 5).
+/* ASSERT is dev-only; VERIFY and PANIC always fire.
    A failing VERIFY in release prints and traps: it is for "this cannot
    happen", not for input validation. */
 #if ASSERT_ENABLED

@@ -4,9 +4,8 @@
 
 #include "base/assert.h"
 
-/* M2 extends M1's vm with exact commit accounting (ROADMAP M2 step 3): the
-   region now tracks its committed prefix, so tests can compare what the
-   allocators believe against what the OS granted (vm_query). */
+/* The region tracks its committed prefix exactly, so tests and callers can
+   compare what the allocators believe against what the OS granted (vm_query). */
 
 u32 vm_page_size(void) {
     SYSTEM_INFO si;
@@ -31,18 +30,14 @@ b32 vm_reserve(VmRegion* r, usize reserve) {
     return 1;
 }
 
-static usize vm_commit_end(usize offset, usize len) {
-    return vm_round_granule(offset + len);
-}
-
 b32 vm_commit(VmRegion* r, usize offset, usize len) {
     ASSERT(r->base != NULL);
     ASSERT(offset <= r->reserve && len <= r->reserve - offset);
-    offset &= ~(usize)(VM_GRANULE - 1);
-    const usize end = vm_commit_end(offset, len);
-    len = end - offset;
+    const usize start = offset & ~(usize)(VM_GRANULE - 1);
+    const usize end = vm_round_granule(offset + len);
+    len = end - start;
     if (len == 0) return 1;
-    if (VirtualAlloc((u8*)r->base + offset, len, MEM_COMMIT, PAGE_READWRITE) == NULL) return 0;
+    if (VirtualAlloc((u8*)r->base + start, len, MEM_COMMIT, PAGE_READWRITE) == NULL) return 0;
     if (end > r->committed) r->committed = end;
     return 1;
 }
@@ -52,11 +47,12 @@ b32 vm_commit(VmRegion* r, usize offset, usize len) {
 b32 vm_decommit(VmRegion* r, usize offset, usize len) {
     ASSERT(r->base != NULL);
     ASSERT(offset <= r->reserve && len <= r->reserve - offset);
-    offset &= ~(usize)(VM_GRANULE - 1);
-    len = vm_round_granule(offset + len) - offset;
+    const usize start = offset & ~(usize)(VM_GRANULE - 1);
+    const usize end = vm_round_granule(offset + len);
+    len = end - start;
     if (len == 0) return 1;
-    if (VirtualFree((u8*)r->base + offset, len, MEM_DECOMMIT) == 0) return 0;
-    if (offset + len >= r->committed) r->committed = offset;
+    if (VirtualFree((u8*)r->base + start, len, MEM_DECOMMIT) == 0) return 0;
+    if (end >= r->committed) r->committed = start;
     return 1;
 }
 

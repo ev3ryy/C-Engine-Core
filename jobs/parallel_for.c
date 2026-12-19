@@ -3,9 +3,8 @@
 #include "jobs/counter.h"
 #include "jobs/job_debug.h"
 
-/* parallel_for (ARCHITECTURE section 2, ROADMAP M5): split [0, n) into chunks,
-   submit them to the frame pool behind one counter, then help until the counter
-   reaches zero.
+/* parallel_for: split [0, n) into chunks, submit them to the frame pool behind
+   one counter, then help until the counter reaches zero.
 
    Granularity: chunks aim at ~16 KB of items, so the per-job overhead (a cache
    line copy plus a decrement) stays negligible, with at least one chunk per
@@ -19,8 +18,8 @@
    running that chunk here rather than dropping it.
 
    Called from inside a job, the range runs sequentially. Waiting from inside a
-   job is what CLAUDE.md section 5 forbids, and a nested helping wait would let
-   one job consume every worker — bounded sequential work is the safe answer. */
+   job is forbidden, and a nested helping wait would let one job consume every
+   worker — bounded sequential work is the safe answer. */
 
 typedef struct PfFrame {
     ParallelFn fn;
@@ -67,8 +66,9 @@ void parallel_for(Jobs* js, ThreadCtx* ctx, usize n, usize item_size, ParallelFn
     }
 
     const u32 workers = js->frame.worker_count + 1; /* +1: the caller helps */
-    const usize per_chunk = (16 * 1024) / (item_size != 0 ? item_size : 1);
-    usize chunks = (n + per_chunk - 1) / per_chunk;
+    const usize raw_per_chunk = (16 * 1024) / (item_size != 0 ? item_size : 1);
+    const usize per_chunk = raw_per_chunk != 0 ? raw_per_chunk : 1;
+    usize chunks = 1 + (n - 1) / per_chunk;
     if (chunks < (usize)workers) chunks = workers;
     if (chunks > 256) chunks = 256;
     if (chunks > n) chunks = n;

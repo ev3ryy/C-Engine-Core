@@ -3,10 +3,10 @@
 
 #include "base/types.h"
 
-/* The log sink (CLAUDE.md section 5: no printf on hot paths). Levels are
+/* The log sink. Levels are
    compile-time gated in release; everything below the level is dropped before
    the message is formatted. Plugin log channels are interned in the host at
-   registration (M8); until then a channel is just a short constant string. */
+   registration; until then a channel is just a short constant string. */
 
 typedef enum LogLevel {
     LOG_TRACE = 0,

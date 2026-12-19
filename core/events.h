@@ -6,17 +6,17 @@
 #include "base/types.h"
 #include "platform/thread.h"
 
-/* Event bus (ARCHITECTURE section 2, ROADMAP M6).
+/* Event bus.
 
    The bus is an explicit object, not a process singleton: every call takes the
-   Events* it works on. CLAUDE.md section 5 forbids global mutable state, and
-   the slot map and the job system settled the same tension the same way.
+   Events* it works on. Global mutable state is forbidden, the same rule the
+   slot map and the job system follow.
 
    A type is interned host memory: id = hash of the name, with the name copied,
-   so a plugin literal cannot go stale after a reload (CLAUDE.md section 6).
-   Registration refuses a second name with the same id, a name longer than
-   EVENTS_NAME_MAX, and a payload no ring can hold; those are the limits, and
-   everything else about calling this API is the host's contract.
+   so a plugin literal cannot go stale after a reload. Registration refuses a
+   second name with the same id, a name longer than EVENTS_NAME_MAX, and a
+   payload no ring can hold; those are the limits, and everything else about
+   calling this API is the host's contract.
 
    Posting is lock-free. Each attached context owns one fixed-capacity ring in
    the bus; the writer publishes a record with a release store and the frame
@@ -27,13 +27,15 @@
    Payload bytes are copied into the ring, not into the frame arena: the frame
    arena is reset at the end of the frame that posted, before the next frame's
    flush, so a payload there would be dead by delivery, and worker contexts
-   have no arena reset point at all. Records and payloads are 8-byte aligned;
-   an event type that needs more alignment than that is not supported.
+   have no arena reset point at all. The flusher stages each payload into the
+   bus's own arena before handing it to a handler. Records and payloads are
+   8-byte aligned; an event type that needs more alignment than that is not
+   supported.
 
-   Ordering, exactly as ARCHITECTURE section 2 promises: the frame thread's own
-   events are delivered in post order, and every other thread's events are
-   delivered in that thread's post order. Nothing is promised across threads.
-   Events posted while a flush runs are delivered by the next flush.
+   Ordering: the frame thread's own events are delivered in post order, and
+   every other thread's events are delivered in that thread's post order.
+   Nothing is promised across threads. Events posted while a flush runs are
+   delivered by the next flush.
 
    Threads: event_register, event_subscribe, event_unsubscribe_owner,
    event_post_immediate, event_flush and event_stats belong to the frame
@@ -46,7 +48,7 @@
 typedef struct Events Events;
 typedef struct EventType EventType;
 
-/* Owner of subscriptions (a plugin, once M8 exists). Zero is never an owner. */
+/* Owner of subscriptions (a plugin or another subsystem). Zero is never an owner. */
 typedef u64 OwnerId;
 #define EVENTS_OWNER_NONE ((OwnerId)0)
 
@@ -69,7 +71,7 @@ struct EventType {
     u64         id;   /* hash of the name */
     usize       size; /* payload bytes copied per post */
     Str         name; /* points into name_buf; host memory, never the caller's */
-    char        name_buf[EVENTS_NAME_MAX];
+    char        name_buf[EVENTS_NAME_MAX + 1];
     Events*     bus;  /* the bus that owns this type */
     u32         type_slot; /* index in the bus, what a record stores */
     u32         sub_count; /* subscription slots ever used */
@@ -118,8 +120,8 @@ EventType* event_register_dbg(Events* ev, const char* name, usize size, u64 id);
 /* False when the type holds EVENTS_MAX_SUBS live subscriptions. */
 b32 event_subscribe(Events* ev, EventType* t, EventFn fn, void* user, OwnerId owner);
 
-/* Removes every subscription the owner holds, on every type (the M8 unload
-   hook). Safe from a handler. */
+/* Removes every subscription the owner holds, on every type (the plugin
+   unload hook). Safe from a handler. */
 void event_unsubscribe_owner(Events* ev, OwnerId owner);
 
 /* Queues a copy of the payload into the calling context's ring. Dropped and
@@ -144,9 +146,8 @@ typedef struct EventStats {
     u32 rings;
 } EventStats;
 
-/* After a flush that saw no new posts and no handler failure: posted ==
-   delivered + dropped. A post refused by a full ring counts only in dropped,
-   never in posted. */
+/* After a quiescent flush: posted == delivered + dropped. A post refused by a
+   full ring counts only in dropped, never in posted. */
 void event_stats(const Events* ev, EventStats* out);
 
 #endif

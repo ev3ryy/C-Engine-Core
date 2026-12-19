@@ -4,9 +4,9 @@
 #include "core/events.h"
 #include "plugin/plugin.h"
 
-/* ARCHITECTURE section 2: integer nanoseconds, accumulator, step limit, dt
-   clamp, alpha, and pacing that sleeps and then spins the last stretch so a
-   1 ms fixed step holds on an idle machine.
+/* Integer nanoseconds, accumulator, step limit, dt clamp, alpha, and pacing
+   that sleeps and then spins the last stretch so a 1 ms fixed step holds on an
+   idle machine.
 
    Every decision here is integer: a floating accumulator drifts and cannot be
    reproduced in a test. */
@@ -34,7 +34,7 @@ LoopStepState host_loop_step(u64 prev_acc_ns, u64 dt_ns, const LoopConfig* cfg) 
         s.clamped = 1;
     }
 
-    u64 acc = prev_acc_ns + dt_ns;
+    u64 acc = prev_acc_ns > (u64)-1 - dt_ns ? (u64)-1 : prev_acc_ns + dt_ns;
     while (acc >= cfg->fixed_step_ns && s.steps < cfg->max_steps) {
         acc -= cfg->fixed_step_ns;
         ++s.steps;
@@ -84,16 +84,16 @@ void host_loop_run(Engine* e, const LoopConfig* cfg, const LoopCallbacks* cb) {
 
         if (cb->should_quit != NULL && cb->should_quit(cb->user)) return;
 
-        /* input (M7): drain the ring before the flush so a fixed step sees this
-           frame's keys and the events posted about them. The ring is drained
-           even when the callback is NULL, or it fills and starts dropping. */
+        /* Input first, so a fixed step sees this frame's keys and the events
+           posted about them. The ring is drained even when the callback is
+           NULL, or it fills and starts dropping. */
         InputEvent iev;
         while (platform_input_poll(&iev)) {
             if (cb->input != NULL) cb->input(e, &iev, cb->user);
         }
 
-        /* events flush (M6): delivered before the fixed steps, so a step sees
-           this frame's work. */
+        /* Events are delivered before the fixed steps, so a step sees this
+           frame's work. */
         if (cb->events != NULL) event_flush(cb->events);
 
         LoopFrameInfo info;
@@ -108,14 +108,16 @@ void host_loop_run(Engine* e, const LoopConfig* cfg, const LoopCallbacks* cb) {
         cb->frame(e, &info, cb->user);
         if (info.quit) return;
 
-        /* Plugins update after the fixed steps, so they see this frame's
-           simulation. The reload check is the frame barrier: the only point
-           where no plugin code is on the stack (CLAUDE.md section 6,
-           invariant 1). */
+        /* Plugins update after the frame callback (fixed steps + render), so
+           they see this frame's simulation. The reload check is the frame
+           barrier: the only point where no plugin code is on the stack. */
         if (cb->plugins != NULL) {
             plugin_update_all(cb->plugins, cb->plugins_ctx, (f32)info.dt_var_ns / 1e9f);
+#if PLUGIN_HOT_RELOAD
             plugin_reload_check(cb->plugins, cb->plugins_ctx);
+#endif
         }
+        if (cb->barrier != NULL) cb->barrier(e, &info, cb->user);
 
         /* One frame per fixed step: the loop's cadence is the simulation's.
            Falling behind rebases the deadline instead of bursting to catch up

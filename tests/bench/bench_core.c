@@ -3,7 +3,7 @@
 #include "platform/platform.h"
 #include "tests/bench/bench.h"
 
-/* M3 benchmark (ROADMAP M3): a zone's begin+end against the ARCHITECTURE
+/* Benchmark: a zone's begin+end against the performance
    section 4 reference of ~20 ns. The profiler writes into a ring big enough
    to hold the run, so the number is the recording path (two clock reads plus
    two 16-byte stores), not the drop path. */
@@ -67,5 +67,5 @@ int main(void) {
 #endif
 
     platform_shutdown();
-    return 0;
+    return bench_failed();
 }

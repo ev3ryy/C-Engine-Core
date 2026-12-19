@@ -12,7 +12,7 @@
 
 #define PRODUCER_THREADS 4
 
-/* M5 test matrix (ARCHITECTURE section 3, ROADMAP M5): the two lock-free
+/* Test matrix: the two lock-free
    containers on their own, then the pool — random dependency graphs, many
    producers through the injector, parallel_for against a sequential reference,
    a helping wait that makes progress from an external thread, shutdown
@@ -210,7 +210,7 @@ TEST(pool_submit_counted_and_continuation) {
         /* The queue holds 64: past that the documented fallback runs the job
            here, which is the same accounting path with a shorter queue. */
         if (!job_submit_counted(f.js, c, count_job_fn, &j, sizeof j, JOB_PRIO_HIGH)) {
-            job_fallback_counted(&f.ctx, c, count_job_fn, &j);
+            job_fallback_counted(&f.ctx, c, count_job_fn, &j, sizeof j);
         }
     }
     jobs_wait(f.js, &f.ctx, c);
@@ -234,7 +234,12 @@ typedef struct RangeArg {
 static void mark_range_fn(ThreadCtx* ctx, void* arg, usize begin, usize end) {
     (void)ctx;
     RangeArg* r = (RangeArg*)arg;
-    TEST_ASSERT(begin <= end);
+    /* Runs on workers: never longjmp out of a worker thread. Record the error
+       atomically in a sentinel slot after the range and check it on the host. */
+    if (begin > end) {
+        __atomic_store_n(&r->seen[0], 0xFFu, __ATOMIC_RELAXED);
+        return;
+    }
     for (usize i = begin; i < end; ++i) __atomic_fetch_add(&r->seen[i], 1, __ATOMIC_RELAXED);
 }
 
@@ -301,7 +306,7 @@ TEST(pool_wait_covers_io_jobs) {
         const b32 queued = (i & 1) != 0
             ? job_submit_io_counted(f.js, c, count_job_fn, &j, sizeof j)
             : job_submit_counted(f.js, c, count_job_fn, &j, sizeof j, JOB_PRIO_LOW);
-        if (!queued) job_fallback_counted(&f.ctx, c, count_job_fn, &j);
+        if (!queued) job_fallback_counted(&f.ctx, c, count_job_fn, &j, sizeof j);
     }
     jobs_wait(f.js, &f.ctx, c);
     TEST_ASSERT_EQ(hits, N, "%llu");
@@ -320,31 +325,41 @@ TEST(pool_wait_covers_io_jobs) {
    closes the gap itself, so the wait terminates regardless of the tree's size.
    That keeps the wait meaningful (it must see every job's decrement) without
    predicting the randomness. */
-typedef struct GraphJob {
+typedef struct GraphCtx {
     Jobs*       js;
     JobCounter* root;
-    u32*        hits; /* atomic */
-    u32         depth;
+    u32*        hits;   /* atomic */
+    u32*        queued; /* atomic: submissions that actually used the pool */
     u32         fanout;
-    u32         seed;
+} GraphCtx;
+
+typedef struct GraphJob {
+    GraphCtx* ctx;
+    u32       depth;
+    u32       seed;
 } GraphJob;
+
+STATIC_ASSERT(sizeof(GraphJob) <= JOBS_PAYLOAD_MAX, "a graph job fits the inline payload");
 
 static void graph_job_fn(ThreadCtx* ctx, void* payload) {
     GraphJob* g = (GraphJob*)payload;
-    __atomic_fetch_add(g->hits, 1, __ATOMIC_RELAXED);
+    GraphCtx* gc = g->ctx;
+    __atomic_fetch_add(gc->hits, 1, __ATOMIC_RELAXED);
     if (g->depth == 0) return;
 
     Rng rng;
     rng_seed(&rng, g->seed);
-    const u32 fan = 1u + (u32)rng_below(&rng, g->fanout);
+    const u32 fan = 1u + (u32)rng_below(&rng, gc->fanout);
     for (u32 i = 0; i < fan; ++i) {
         GraphJob child = *g;
         child.depth = g->depth - 1;
         child.seed = (u32)rng_u64(&rng);
         /* Submitted from inside a job: queuing is fine, waiting is not. */
-        if (!job_submit_counted(g->js, g->root, graph_job_fn, &child, sizeof child,
+        if (!job_submit_counted(gc->js, gc->root, graph_job_fn, &child, sizeof child,
                                 JOB_PRIO_HIGH)) {
-            job_fallback_counted(ctx, g->root, graph_job_fn, &child);
+            job_fallback_counted(ctx, gc->root, graph_job_fn, &child, sizeof child);
+        } else {
+            __atomic_fetch_add(gc->queued, 1, __ATOMIC_RELAXED);
         }
     }
 }
@@ -374,27 +389,31 @@ TEST(pool_random_dependency_graphs) {
     }
 
     u32 hits = 0;
+    u32 queued = 0;
     /* One decrement per node: the reference count, so the wait is meaningful
        (it must observe exactly that many). */
     JobCounter* c = job_counter_create(f.js, expected);
     TEST_ASSERT(c != NULL);
+    GraphCtx gc = { f.js, c, &hits, &queued, FANOUT };
 
     for (u32 r = 0; r < ROOTS; ++r) {
         GraphJob g;
-        g.js = f.js;
-        g.root = c;
-        g.hits = &hits;
+        g.ctx = &gc;
         g.depth = DEPTH;
-        g.fanout = FANOUT;
         g.seed = 0x9e3779b9u * (r + 1);
         /* A full queue falls back to running the root here; its subtree obeys
            the same rule inside the job. */
         if (!job_submit_counted(f.js, c, graph_job_fn, &g, sizeof g, JOB_PRIO_HIGH)) {
-            job_fallback_counted(&f.ctx, c, graph_job_fn, &g);
+            job_fallback_counted(&f.ctx, c, graph_job_fn, &g, sizeof g);
+        } else {
+            __atomic_fetch_add(&queued, 1, __ATOMIC_RELAXED);
         }
     }
     jobs_wait(f.js, &f.ctx, c);
     TEST_ASSERT_EQ(job_counter_count(c), 0, "%llu");
+    /* At least some nodes must really travel through the pool; an inline-only
+       run would make this stress test pass without touching concurrency. */
+    TEST_ASSERT_MSG(queued > 0, "graph jobs never reached the pool");
     /* Exactly the model's node count ran, and each ran exactly once. */
     TEST_ASSERT_EQ(hits, expected, "%llu");
     job_counter_free(c);
@@ -421,7 +440,7 @@ static void producer_thread_fn(void* arg) {
     for (u32 i = 0; i < p->n; ++i) {
         CountJob j = { p->hits, 1 };
         if (!job_submit_counted(p->js, p->c, sum_job_fn, &j, sizeof j, JOB_PRIO_HIGH)) {
-            job_fallback_counted(ctx, p->c, sum_job_fn, &j);
+            job_fallback_counted(ctx, p->c, sum_job_fn, &j, sizeof j);
         }
     }
 }
@@ -490,7 +509,7 @@ TEST(pool_counter_reuse_starts_clean) {
 
 /* parallel_for from inside a job runs the range sequentially: a nested helping
    wait would let one job consume every worker, and waiting inside a job is what
-   CLAUDE.md section 5 forbids. Driven through a real job that calls it. */
+   the coding contract forbids. Driven through a real job that calls it. */
 typedef struct NestedArg {
     Jobs* js;
     u32*  seen; /* one slot per item, atomic */
@@ -529,7 +548,7 @@ TEST(pool_parallel_for_inside_a_job_is_sequential) {
     fix_close(&f);
 }
 
-/* The rule CLAUDE.md section 5 makes non-negotiable: a job never waits inside
+/* The rule the coding contract makes non-negotiable: a job never waits inside
    itself. Debug builds assert it, so proving it needs a process that dies —
    which is what the harness's child-process crash tests are for. The body
    builds a one-worker pool, submits a job that waits on its own counter, and
@@ -562,6 +581,21 @@ TEST(job_waits_inside_itself_asserts) {
 #endif
 }
 
+/* Item sizes above the 16 KB chunk target used to make per_chunk zero and
+   divide by zero. Every item must still be covered exactly once. */
+TEST(pool_parallel_for_large_item_size) {
+    PoolFix f;
+    TEST_ASSERT(fix_open(&f, 2, 0));
+    enum { N = 4 };
+    static u32 seen[N];
+    mem_zero(seen, sizeof seen);
+    RangeArg r = { seen, N };
+    parallel_for(f.js, &f.ctx, N, 16385, mark_range_fn, &r);
+    parallel_for(f.js, &f.ctx, N, (usize)-1, mark_range_fn, &r);
+    for (u32 i = 0; i < N; ++i) TEST_ASSERT_EQ(seen[i], 2, "%llu");
+    fix_close(&f);
+}
+
 void tests_register(TestList* l) {
     TEST_ADD(l, deque_push_pop_single_thread);
     TEST_ADD(l, injector_fifo_and_refusal);
@@ -574,6 +608,7 @@ void tests_register(TestList* l) {
     TEST_ADD(l, pool_many_external_producers);
     TEST_ADD(l, pool_counter_reuse_starts_clean);
     TEST_ADD(l, pool_parallel_for_inside_a_job_is_sequential);
+    TEST_ADD(l, pool_parallel_for_large_item_size);
     TEST_ADD(l, job_waits_inside_itself_asserts);
     TEST_ADD_CRASH(l, job_waits_inside_itself_body);
 }

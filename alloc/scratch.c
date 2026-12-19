@@ -2,11 +2,8 @@
 
 #include "base/assert.h"
 
-/* Two arenas per thread, alternated by nesting depth (ROADMAP M1 step 4).
-   The alternation is the point: memory handed out at level N is never reused
-   at level N+2 while the level-N scope still holds it. alloc/scratch.c is the
-   file ROADMAP calls scratch.c, under the module-prefixed name every core file
-   uses. */
+/* Two arenas per thread, alternated by nesting depth: memory handed out at
+   level N is reused only at level N+2, after the level-N scope has closed. */
 
 b32 scratch_init(Scratch* s, usize reserve) {
     s->depth = 0;

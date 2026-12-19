@@ -5,29 +5,28 @@
 #include "base/compiler.h"
 #include "base/types.h"
 
-/* The explicit per-thread context (CLAUDE.md section 5 "TLS and ThreadCtx"):
+/* The explicit per-thread context:
    scratch arenas, frame arena, profiler ring and worker id, passed to every
    callback and job. TLS is only used inside platform/ to find it on threads
    the engine did not create.
 
-   Declared at the platform boundary (ROADMAP 1.6, confirmed before M2): alloc
+   Declared at the platform boundary: alloc
    sits below platform and supplies the arenas, so platform may include alloc;
-   the profiler ring stays opaque until M3 fills it in. */
+   the profiler/event rings stay opaque to this header. */
 
-typedef struct ProfRing ProfRing; /* opaque; core/profiler fills it at M3 */
-typedef struct EvRing   EvRing;   /* opaque; core/events fills it at M6 */
+typedef struct ProfRing ProfRing; /* opaque; owned by core/profiler */
+typedef struct EvRing   EvRing;   /* opaque; owned by core/events */
 
 typedef struct ThreadCtx {
-    /* Cache-line aligned so two contexts never share a line (CLAUDE.md section
-       5, false sharing); sizeof is therefore a multiple of CACHE_LINE. */
+    /* Cache-line aligned so two contexts never share a line; sizeof is therefore a multiple of CACHE_LINE. */
     _Alignas(CACHE_LINE) Scratch scratch;
     Frame     frame;
     ProfRing* prof;
-    /* The event bus ring this context posts through (M6); NULL until the bus
+    /* The event bus ring this context posts through; NULL until the bus
        attaches it, and event_post asserts on a NULL rather than dropping. */
     EvRing*   ev;
     u32       worker_id;
-    /* Jobs running on this thread right now (M5): the debug assertion that a
+    /* Jobs running on this thread right now: the debug assertion that a
        job never waits inside itself reads it, and it is per thread because a
        worker takes jobs from both pools. */
     u32       job_depth;

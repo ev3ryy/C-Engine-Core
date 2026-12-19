@@ -1,5 +1,5 @@
-/* tools/loc.c — counts lines per module against the budgets in ARCHITECTURE.md
-   section 1 (ROADMAP 1.2). Outside the core budget. */
+/* tools/loc.c — counts lines per module against the budgets in
+   docs/ENGINE.md section 3. Outside the core budget. Windows-only tool. */
 
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
@@ -13,22 +13,33 @@
 typedef int32_t b32;
 
 typedef struct Module {
-    const char* dir;
+    const char* name;
     int budget;
+    b32 is_dir;            /* 1: count every .c/.h under dir; 0: list files */
+    const char* dir;
+    const char* files[8];
+    int file_count;
 } Module;
 
 /* The core budget covers base + alloc + platform + core + jobs + plugin + host;
-   build.c, tests, tools and the Linux headless backend sit outside it. */
+   build.c, tests, tools and the Linux headless backend sit outside it. The
+   platform row includes the portable files at the root of platform/ as well as
+   the win32 backend; only platform/linux_headless is excluded. */
 static const Module k_modules[] = {
-    { "base", 900 },
-    { "alloc", 1000 },
-    { "platform", 1500 },
-    /* profiler 933 (re-baselined at M3) + slotmap 300 + events 400 = 1633; the
-       row is raised now so M4 and M6 are not read as an overshoot of 1250. */
-    { "core", 1633 },
-    { "jobs", 1100 },
-    { "plugin", 900 },
-    { "host", 500 },
+    { "base", 900, 1, "base", { NULL }, 0 },
+    { "alloc", 1000, 1, "alloc", { NULL }, 0 },
+    { "platform", 1500, 0, "platform",
+      { "platform\\platform.h", "platform\\vm.h", "platform\\thread.h",
+        "platform\\input.c", "platform\\thread_ctx.c", NULL }, 5 },
+    { "core/profiler", 933, 0, "core",
+      { "core\\profiler.h", "core\\profiler.c", NULL }, 2 },
+    { "core/slotmap", 300, 0, "core",
+      { "core\\slotmap.h", "core\\slotmap.c", "core\\slotmap_define.h", NULL }, 3 },
+    { "core/events", 400, 0, "core",
+      { "core\\events.h", "core\\events.c", NULL }, 2 },
+    { "jobs", 1100, 1, "jobs", { NULL }, 0 },
+    { "plugin", 900, 1, "plugin", { NULL }, 0 },
+    { "host", 500, 1, "host", { NULL }, 0 },
 };
 
 static b32 is_source(const char* name) {
@@ -39,7 +50,10 @@ static b32 is_source(const char* name) {
 
 static int count_lines(const char* path) {
     FILE* f = fopen(path, "rb");
-    if (f == NULL) return 0;
+    if (f == NULL) {
+        fprintf(stderr, "loc: cannot read %s\n", path);
+        return -1;
+    }
     int lines = 0;
     int c;
     b32 last_nl = 1;
@@ -84,7 +98,9 @@ static int count_dir(const char* root) {
                     ++sp;
                 }
             } else if (is_source(data.cFileName)) {
-                total += count_lines(path);
+                const int n = count_lines(path);
+                if (n < 0) return -1;
+                total += n;
             }
         } while (FindNextFileA(h, &data));
         FindClose(h);
@@ -92,29 +108,43 @@ static int count_dir(const char* root) {
     return total;
 }
 
-/* Only the win32 backend counts toward platform; the Linux headless backend is
-   deliberately outside the budget (CLAUDE.md section 4). */
-static int module_lines(const char* dir) {
-    if (strcmp(dir, "platform") != 0) return count_dir(dir);
-    const int win32 = count_dir("platform\\win32");
-    const int facade = count_lines("platform\\platform.h") + count_lines("platform\\vm.h");
-    return win32 + facade;
+static int module_lines(const Module* m) {
+    int total = 0;
+    if (m->is_dir) {
+        total = count_dir(m->dir);
+        return total;
+    }
+    for (int i = 0; i < m->file_count; ++i) {
+        const int n = count_lines(m->files[i]);
+        if (n < 0) return -1;
+        total += n;
+    }
+    if (strcmp(m->name, "platform") == 0) {
+        const int win32 = count_dir("platform\\win32");
+        if (win32 < 0) return -1;
+        total += win32;
+    }
+    return total;
 }
 
 int main(void) {
     int grand = 0;
     int budget_total = 0;
-    printf("%-12s %8s %8s %8s  %s\n", "module", "budget", "actual", "delta", "status");
+    int failed = 0;
+    printf("%-14s %8s %8s %8s  %s\n", "module", "budget", "actual", "delta", "status");
     for (size_t i = 0; i < sizeof k_modules / sizeof k_modules[0]; ++i) {
-        const int actual = module_lines(k_modules[i].dir);
-        if (actual == 0) continue; /* module not started yet */
+        const int actual = module_lines(&k_modules[i]);
+        if (actual < 0) {
+            failed = 1;
+            continue;
+        }
         const int delta = actual - k_modules[i].budget;
         const b32 over_20pct = actual > k_modules[i].budget * 12 / 10;
-        printf("%-12s %8d %8d %+8d  %s\n", k_modules[i].dir, k_modules[i].budget, actual, delta,
-               over_20pct ? "OVER +20%" : (delta > 0 ? "over" : "ok"));
+        printf("%-14s %8d %8d %+8d  %s\n", k_modules[i].name, k_modules[i].budget, actual,
+               delta, over_20pct ? "OVER +20%" : (delta > 0 ? "over" : "ok"));
         grand += actual;
         budget_total += k_modules[i].budget;
     }
-    printf("%-12s %8d %8d %+8d\n", "total", budget_total, grand, grand - budget_total);
-    return 0;
+    printf("%-14s %8d %8d %+8d\n", "total", budget_total, grand, grand - budget_total);
+    return failed ? 1 : 0;
 }

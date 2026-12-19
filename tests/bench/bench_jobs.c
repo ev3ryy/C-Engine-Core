@@ -5,7 +5,7 @@
 #include "platform/platform.h"
 #include "tests/bench/bench.h"
 
-/* M5 benchmarks (ROADMAP M5, ARCHITECTURE section 4):
+/* Benchmarks:
    - an empty job's submit + execute against the 100-200 ns reference;
    - parallel_for's scaling against the one-worker time.
 
@@ -26,7 +26,7 @@ static void empty_job_fn(ThreadCtx* ctx, void* payload) {
 
 /* Submits one job per iteration and waits every BENCH_BATCH jobs: a per-job
    round-trip (create, submit, park, free) would measure the scheduler, not the
-   job cost ARCHITECTURE section 4 refers to. The batch is what a frame does:
+   job cost the performance reference refers to. The batch is what a frame does:
    submit N jobs, wait once at the barrier. The wait drains the whole pool, not
    just the batch, or the next batch would race the previous one for workers. */
 enum { BENCH_BATCH = 64 };
@@ -44,7 +44,7 @@ static void bench_submit_execute(void* arg, usize iters) {
         if (c == NULL) return;
         for (u32 i = 0; i < batch; ++i) {
             if (!job_submit_counted(b->js, c, empty_job_fn, NULL, 0, JOB_PRIO_HIGH)) {
-                job_fallback_counted(b->ctx, c, empty_job_fn, NULL);
+                job_fallback_counted(b->ctx, c, empty_job_fn, NULL, 0);
             }
         }
         jobs_wait(b->js, b->ctx, c);
@@ -106,9 +106,9 @@ int main(void) {
     b.c = NULL;
     bench_report("job submit+execute (empty)", bench_submit_execute, &b, 20000, 200.0);
 
-    /* Scaling (ROADMAP M5): the same work through the pool against one thread.
+    /* Scaling: the same work through the pool against one thread.
        Both sides hash the same range; the ratio is printed, not asserted,
-       because only the reference machine makes it meaningful (ROADMAP 1.4).
+       because only the reference machine makes it meaningful.
        The hashes differ by construction (the parallel side XORs per-chunk
        hashes), so only the time is compared. */
     BenchPf p;
@@ -143,5 +143,5 @@ int main(void) {
     thread_ctx_destroy(&ctx);
     jobs_shutdown(js);
     platform_shutdown();
-    return 0;
+    return bench_failed();
 }

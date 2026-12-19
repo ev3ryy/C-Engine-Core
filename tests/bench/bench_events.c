@@ -3,8 +3,8 @@
 #include "alloc/alloc.h"
 #include "tests/bench/bench.h"
 
-/* M6 benchmark (ROADMAP M6): post + flush with one subscriber, for the record;
-   ARCHITECTURE section 4 sets no threshold for the event bus.
+/* Benchmark: post + flush with one subscriber, for the record;
+   the performance reference sets no threshold for the event bus.
 
    The binary does not link tests/test_alloc.c, so it carries the vm-backed
    allocator from alloc/alloc.h. The ring is drained every iteration: the ring
@@ -100,5 +100,5 @@ int main(void) {
     events_shutdown(ev);
     printf("alloc after shutdown: %llu live blocks\n",
            (unsigned long long)(st.allocs > st.frees ? st.allocs - st.frees : 0));
-    return 0;
+    return bench_failed();
 }

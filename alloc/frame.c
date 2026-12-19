@@ -3,9 +3,8 @@
 #include "base/assert.h"
 
 /* The frame arena. Only the host resets it, at the frame barrier, after every
-   frame job has finished (ARCHITECTURE section 2 frame phases). Jobs do not
-   even reach this API: frame_alloc is called with the ThreadCtx the host and
-   main-thread callbacks hold. M5 adds the assertion that a job never resets. */
+   frame job has finished. Jobs do not reach this API: frame_alloc is called
+   with the ThreadCtx the host and main-thread callbacks hold. */
 
 b32 frame_init(Frame* f, usize reserve) { return arena_init(&f->arena, reserve); }
 

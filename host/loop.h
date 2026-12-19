@@ -5,13 +5,13 @@
 #include "host/config.h"
 #include "platform/platform.h"
 
-/* The headless main loop (ARCHITECTURE section 2): integer-nanosecond time,
-   fixed step with an accumulator, a per-frame step limit, a dt clamp after a
-   pause, and `alpha` for interpolation. Frame phases:
-     input -> events flush -> fixed x N -> update -> render -> frame barrier
-   The input phase (M7) drains the input ring into LoopCallbacks.input; the
-   events flush runs the bus the callback installed (M6), see
-   LoopCallbacks.events. */
+/* The main loop: integer-nanosecond time, fixed step with an accumulator, a
+   per-frame step limit, a dt clamp after a pause, and `alpha` for
+   interpolation. Frame phases:
+     input -> events flush -> frame (fixed steps + render) -> plugin update ->
+     reload barrier -> optional barrier callback -> pacing
+   The input phase drains the input ring into LoopCallbacks.input; the events
+   flush runs the bus the callback installed. */
 
 typedef struct Engine Engine; /* host-owned singleton (host/engine.h) */
 typedef struct Events Events;
@@ -26,29 +26,32 @@ typedef struct LoopFrameInfo {
 } LoopFrameInfo;
 
 typedef struct LoopCallbacks {
-    /* Called once per frame after the fixed steps. Sets info->quit to stop. */
+    /* Called once per frame after the fixed steps. Runs the caller's fixed
+       steps and render; sets info->quit to stop. */
     void (*frame)(Engine* e, LoopFrameInfo* info, void* user);
     void* user;
     /* The event bus to flush at the events-flush phase, before this frame's
        fixed steps: work posted during the last frame is visible before any
-       step runs. events_flush asserts it is called on the thread the bus
+       step runs. event_flush asserts it is called on the thread the bus
        attached as main, so a loop on another thread must pass NULL (or the
        bus must have attached that thread). NULL skips the phase. */
     Events* events;
     /* Called once per drained input event at the input phase, before the events
-       flush (M7). NULL skips delivery; the ring is still drained, because a
-       ring nobody empties fills and starts dropping. */
+       flush. NULL skips delivery; the ring is still drained, because a ring
+       nobody empties fills and starts dropping. */
     void (*input)(Engine* e, const InputEvent* ev, void* user);
     /* Polled once per frame before the input phase; nonzero ends the loop. The
        engine thread uses it to notice a window that the pump thread saw close,
        which is a fact no callback argument carries. NULL never quits. */
     b32 (*should_quit)(void* user);
-    /* The plugin registry to update and to check for reloads (M8). Update runs
-       after the fixed steps; the reload check runs at the frame barrier, which
-       is the only place a reload may happen (CLAUDE.md section 6, invariant
-       1). NULL skips both. */
+    /* The plugin registry to update and to check for reloads. Update runs after
+       the frame callback; the reload check runs at the frame barrier, which is
+       the only place a reload may happen. NULL skips both. */
     PluginRegistry* plugins;
     ThreadCtx*      plugins_ctx; /* the context plugins update with; NULL uses none */
+    /* Optional frame-barrier hook run after plugin update and reload (where
+       profiler collection or host bookkeeping belongs). NULL skips it. */
+    void (*barrier)(Engine* e, const LoopFrameInfo* info, void* user);
 } LoopCallbacks;
 
 void host_loop_run(Engine* e, const LoopConfig* cfg, const LoopCallbacks* cb);

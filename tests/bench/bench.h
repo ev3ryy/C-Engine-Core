@@ -1,12 +1,13 @@
 #ifndef TESTS_BENCH_BENCH_H
 #define TESTS_BENCH_BENCH_H
 
-/* Benchmark helper (ROADMAP 1.4): monotonic clock, warmup pass, median of N
-   reps, ns/op printed against the ARCHITECTURE.md section 4 reference value.
+/* Benchmark helper: monotonic clock, warmup pass, median of N
+   reps, ns/op printed against the the performance reference reference value.
    A run fails only at more than twice the threshold: the document calls those
    numbers reference points, not promises. Outside the core line budget. */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <windows.h>
 
 #include "base/types.h"
@@ -22,7 +23,11 @@ static inline u64 bench_now_ns(void) {
     }
     LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
-    return (u64)((c.QuadPart * 1000000000ull) / (u64)freq.QuadPart);
+    /* Split the multiply through the divisor: q * 1e9 overflows after ~15
+       minutes of uptime at a 10 MHz counter. */
+    const u64 q = (u64)c.QuadPart;
+    const u64 f = (u64)freq.QuadPart;
+    return (q / f) * 1000000000ull + ((q % f) * 1000000000ull) / f;
 }
 
 static inline int bench_cmp_u64(const void* a, const void* b) {
@@ -36,6 +41,12 @@ static inline void bench_sink(const void* p) {
     static volatile u8 g_sink;
     g_sink = *(const volatile u8*)p ^ g_sink;
 }
+
+static b32 g_bench_failed;
+
+/* Every benchmark main returns bench_failed() so a printed FAIL is also a
+   process failure, not just a line in the log. */
+static inline int bench_failed(void) { return g_bench_failed ? 1 : 0; }
 
 /* threshold_ns <= 0 means "for the record", always pass. */
 static inline void bench_report(const char* name, BenchFn fn, void* arg, usize iters,
@@ -57,7 +68,10 @@ static inline void bench_report(const char* name, BenchFn fn, void* arg, usize i
     if (threshold_ns > 0.0) {
         if (per_op <= threshold_ns) verdict = "pass";
         else if (per_op <= threshold_ns * 2.0) verdict = "close";
-        else verdict = "FAIL";
+        else {
+            verdict = "FAIL";
+            g_bench_failed = 1;
+        }
     }
     printf("%-28s %10.2f ns/op", name, per_op);
     if (threshold_ns > 0.0) printf("  (ref %.0f ns)  %s", threshold_ns, verdict);

@@ -2,7 +2,7 @@
 #include "platform/platform.h"
 
 /* Process-wide backend initialization. No timer-resolution call: that lives in
-   winmm, which is not on the allowed import list (CLAUDE.md section 2). The
+   winmm, which is not on the allowed import list. The
    high-resolution waitable timer gives the loop the sub-millisecond sleeps it
    needs without it. */
 

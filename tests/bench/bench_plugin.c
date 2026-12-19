@@ -8,8 +8,8 @@
 #include "platform/platform.h"
 #include "tests/bench/bench.h"
 
-/* M8 benchmark (ROADMAP M8): hot reload without a compilation, against
-   ARCHITECTURE section 4's "< ~100-200 ms".
+/* Benchmark: hot reload without a compilation, against
+   the performance reference's "< ~100-200 ms".
 
    The measured operation is one full plugin_reload of the demo DLL: copy the
    module under a unique name, load it, run on_reload, unload the old copy and
@@ -83,7 +83,7 @@ int main(void) {
 
     /* A reload costs tens of milliseconds (a DLL load dominates), so the
        iteration count is small and the threshold is in ms, not ns: 150 ms is
-       the middle of ARCHITECTURE section 4's 100-200 ms band. */
+       the middle of the performance reference's 100-200 ms band. */
     printf("hot reload, no compilation       ");
     {
         const u64 t0 = platform_time_ns();
@@ -98,6 +98,7 @@ int main(void) {
     PluginStats st;
     plugin_stats(reg, &st);
     printf("reloads: %u  modules live: %u\n", (unsigned)st.reloads, (unsigned)st.modules_live);
+    return arg.ok && st.modules_live == 1 && st.reloads == 5 ? 0 : 1;
 
     plugin_registry_destroy(reg);
     thread_ctx_destroy(&ctx);

@@ -8,7 +8,7 @@
 #include "jobs/jobs.h"
 
 /* Bounded MPMC queue: how external threads and jobs that do not own a deque
-   hand work to a pool (ARCHITECTURE section 2). One ring per priority, so a
+   hand work to a pool. One ring per priority, so a
    frame job never waits behind a background flood.
 
    Vyukov's bounded MPMC queue: every slot carries a sequence number that is
@@ -20,7 +20,7 @@
    signed form, which is what makes the wrap correct without a 64-bit counter.
 
    Overflow policy: refuse. The submitter gets 0 and owns the work again; a
-   dropped job is worse than a synchronous fallback (ROADMAP M5 risks), and
+   dropped job is worse than a synchronous fallback, and
    overwriting would make loss undetectable. */
 
 /* The slot is padded to exactly two cache lines: the sequence word and the job

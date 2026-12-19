@@ -1,7 +1,7 @@
 #ifndef TESTS_TEST_H
 #define TESTS_TEST_H
 
-/* Minimal micro-harness (ROADMAP 1.3): a static array of {name, fn} filled by
+/* Minimal micro-harness: a static array of {name, fn} filled by
    an explicit registration call per test TU. No constructors, no linker
    sections, no external framework — ASan-friendly and plain C11. */
 
@@ -30,7 +30,7 @@ void test_list_add(TestList* l, const char* name, TestFn fn, b32 is_crash);
 
 /* A failed check aborts only the current test: the runner wraps each test in
    setjmp and the macros longjmp out of it. setjmp/longjmp is forbidden in the
-   core (CLAUDE.md 5); this harness is not the core. */
+   core; this harness is not the core. */
 extern jmp_buf g_test_jmp;
 extern const char* g_test_fail_msg;
 extern const char* g_test_fail_file;
@@ -39,7 +39,7 @@ extern int g_test_fail_line;
 #define TEST(name) static void test_##name(void)
 #define TEST_ADD(l, name) test_list_add((l), #name, test_##name, 0)
 /* Registered but never run in the suite: a child process runs it and expects
-   it to die by assert/trap (ROADMAP 1.3). */
+   it to die by assert/trap. */
 #define TEST_ADD_CRASH(l, name) test_list_add((l), #name, test_##name, 1)
 
 #define TEST_FAIL_AT(file, line, msg)                                              \
@@ -77,6 +77,11 @@ extern int g_test_fail_line;
 
 /* Runs the named crash test in a child process; true when it died abnormally. */
 b32 test_child_expect_abort(const char* test_name);
+/* Same, with one environment variable set for the child only (for example
+   ASAN_OPTIONS=handle_segv=0 so the platform crash filter receives the AV the
+   test is about instead of ASan's own handler). NULL key sets nothing. */
+b32 test_child_expect_abort_env(const char* test_name, const char* env_key,
+                                const char* env_value);
 
 /* Implemented by the test TU linked into a binary; test_main.c calls it. */
 void tests_register(TestList* l);

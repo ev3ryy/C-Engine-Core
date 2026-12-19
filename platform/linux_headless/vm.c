@@ -25,9 +25,19 @@ static usize vm_round_granule(usize n) {
 b32 vm_reserve(VmRegion* r, usize reserve) {
     if (reserve == 0) reserve = VM_GRANULE;
     reserve = vm_round_granule(reserve);
-    void* p = mmap(NULL, reserve, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED) return 0;
-    r->base = p;
+    if (reserve > (usize)-1 - VM_GRANULE) return 0;
+    /* mmap only promises page alignment; the VM contract promises
+       VM_GRANULE-aligned bases, so reserve one spare granule and trim it. */
+    const usize total = reserve + VM_GRANULE;
+    void* raw = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (raw == MAP_FAILED) return 0;
+    const uintptr_t base = (uintptr_t)raw;
+    const uintptr_t aligned = (base + (VM_GRANULE - 1)) & ~(uintptr_t)(VM_GRANULE - 1);
+    const usize prefix = (usize)(aligned - base);
+    const usize suffix = total - prefix - reserve;
+    if (prefix != 0) munmap(raw, prefix);
+    if (suffix != 0) munmap((u8*)aligned + reserve, suffix);
+    r->base = (void*)aligned;
     r->reserve = reserve;
     r->committed = 0;
     return 1;
@@ -36,11 +46,11 @@ b32 vm_reserve(VmRegion* r, usize reserve) {
 b32 vm_commit(VmRegion* r, usize offset, usize len) {
     ASSERT(r->base != NULL);
     ASSERT(offset <= r->reserve && len <= r->reserve - offset);
-    offset &= ~(usize)(VM_GRANULE - 1);
+    const usize start = offset & ~(usize)(VM_GRANULE - 1);
     const usize end = vm_round_granule(offset + len);
-    len = end - offset;
+    len = end - start;
     if (len == 0) return 1;
-    if (mprotect((u8*)r->base + offset, len, PROT_READ | PROT_WRITE) != 0) return 0;
+    if (mprotect((u8*)r->base + start, len, PROT_READ | PROT_WRITE) != 0) return 0;
     if (end > r->committed) r->committed = end;
     return 1;
 }
@@ -48,14 +58,15 @@ b32 vm_commit(VmRegion* r, usize offset, usize len) {
 b32 vm_decommit(VmRegion* r, usize offset, usize len) {
     ASSERT(r->base != NULL);
     ASSERT(offset <= r->reserve && len <= r->reserve - offset);
-    offset &= ~(usize)(VM_GRANULE - 1);
-    len = vm_round_granule(offset + len) - offset;
+    const usize start = offset & ~(usize)(VM_GRANULE - 1);
+    const usize end = vm_round_granule(offset + len);
+    len = end - start;
     if (len == 0) return 1;
-    if (mprotect((u8*)r->base + offset, len, PROT_NONE) != 0) return 0;
+    if (mprotect((u8*)r->base + start, len, PROT_NONE) != 0) return 0;
     /* Return the pages to the kernel now rather than at the next commit: the
        decommit exists to give memory back. */
-    madvise((u8*)r->base + offset, len, MADV_DONTNEED);
-    if (offset + len >= r->committed) r->committed = offset;
+    madvise((u8*)r->base + start, len, MADV_DONTNEED);
+    if (end >= r->committed) r->committed = start;
     return 1;
 }
 
